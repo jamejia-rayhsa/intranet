@@ -327,13 +327,16 @@ async function main() {
     const rt = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
     const e4 = await estadoQ(pid["2026-10-16"]);
     ok("reintento SIN lote (todos los lotes): se cierra, sin reabrir otra vez, y el flag vuelve a false", rt.estado === 200 && rt.json.datos.pendientes === false && e4.estado === "cerrado" && e4.no_cerrar_automatico === false && e4.veces_reabierto === reab1 + 1, JSON.stringify([rt.json && rt.json.datos, e4, reab1]));
-    ok("una quincena abierta por RH (no por la importación) nunca la cierra el reintento", await (async () => {
+    ok("R2-2: una quincena abierta por RH (sin el motivo de la importación) NUNCA la cierra el reintento, aunque el estado sea abierta_*; queda pendiente", await (async () => {
       await q("UPDATE asistencia_periodos SET estado='abierto', reabierto_en=NOW(), no_cerrar_automatico=true WHERE id=$1", [pid["2026-09-16"]]);
-      await q("INSERT INTO vacaciones_historico_quincenas (lote_importacion, periodo_id, estado) VALUES ($1,$2,'pendiente')", [crypto.randomUUID(), pid["2026-09-16"]]);
+      const loteRH = crypto.randomUUID();
+      await q("INSERT INTO vacaciones_historico_quincenas (lote_importacion, periodo_id, estado) VALUES ($1,$2,'abierta_cierre')", [loteRH, pid["2026-09-16"]]);
       const r = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
       const e = await estadoQ(pid["2026-09-16"]);
+      const fRH = (await q("SELECT estado FROM vacaciones_historico_quincenas WHERE lote_importacion=$1", [loteRH])).rows[0].estado;
+      await q("DELETE FROM vacaciones_historico_quincenas WHERE lote_importacion=$1", [loteRH]);
       await q("UPDATE asistencia_periodos SET estado='cerrado', cerrado_en=NOW(), tipo_cierre='manual', no_cerrar_automatico=false WHERE id=$1", [pid["2026-09-16"]]);
-      return r.estado === 200 && e.estado === "abierto";
+      return r.estado === 200 && e.estado === "abierto" && fRH === "pendiente" && r.json.datos.pendientes === true;
     })());
 
     seccion("Concurrencia con el motor");
@@ -396,6 +399,71 @@ async function main() {
     lockEmp.release();
     ok("B-4: empleado bloqueado por una alta manual = 409 con mensaje de empleado (no 'otra importación'), ≈3 s", b4.resp[0].estado === 409 && /uno de los empleados/.test(b4.resp[0].json.mensaje) && !/otra importación/.test(b4.resp[0].json.mensaje) && Date.now() - t1 < 9000, JSON.stringify(b4.resp[0].json));
     ok("M-4: no hay restricción gist (la validación de traslapes vive en el código bajo 4217)", Number((await q("SELECT COUNT(*) FROM pg_constraint WHERE conrelid='solicitudes_vacaciones'::regclass AND contype='x'")).rows[0].count) === 0);
+
+    seccion("Segunda tanda de la revisión: pendientes, snapshots reintentables, candado de reproceso, 409 al anular");
+    const pend0 = await http(b, "GET", "/api/vacaciones/historico/pendientes", T);
+    ok("GET /historico/pendientes (consulta ligera): 200 para RH, 403 para portal_admin", pend0.estado === 200 && typeof pend0.json.datos.quincenas === "number" && (await http(b, "GET", "/api/vacaciones/historico/pendientes", U.portal_admin.token)).estado === 403, JSON.stringify(pend0));
+    // R2-5: snapshots pendientes persistidos y reparables sin conocer el lote
+    const SN2 = await nuevoEmp("SN2");
+    const rell = Array.from({ length: 99 }, (_, i) => ({ _fila: i + 2, numero_nomina: "88888", fecha_inicial: "2025-09-01", fecha_final: "2025-09-02" }));
+    const arch4 = [...rell, { _fila: 101, numero_nomina: "CSN2", fecha_inicial: "2025-09-08", fecha_final: "2025-09-12" }, { _fila: 102, numero_nomina: "CSN2", fecha_inicial: "2025-06-02", fecha_final: "2025-06-06" }];
+    const m5 = await importarArchivo(b, T, arch4, { quincenas: false });
+    const flag = async () => (await q("SELECT snapshots_pendientes FROM vacaciones_historico_lotes WHERE lote_importacion=$1", [m5.lote])).rows[0];
+    ok("R2-5: tras aplicar, el lote queda con snapshots PENDIENTES (persistido)", (await flag()).snapshots_pendientes === true);
+    const lock3 = await pg.connect();
+    await lock3.query("SELECT pg_advisory_lock(4217, $1)", [SN2]);
+    const f1 = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
+    await lock3.query("SELECT pg_advisory_unlock(4217, $1)", [SN2]);
+    lock3.release();
+    ok("R2-5: con el empleado ocupado el reintento NO falla: informa snapshots pendientes y no se detiene", f1.estado === 200 && f1.json.datos.snapshots_fallidos >= 1 && f1.json.datos.pendientes === true && (await flag()).snapshots_pendientes === true, JSON.stringify(f1.json && f1.json.datos));
+    const f2 = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
+    const sn = (await q("SELECT dias_pendientes_inicial AS i, dias_pendientes_final AS f FROM solicitudes_vacaciones WHERE empleado_id=$1 AND origen='historico' ORDER BY fecha_inicial", [SN2])).rows;
+    ok("R2-5: el reintento SIN lote_id repara los snapshots (20→15 y 15→10) y limpia el pendiente", f2.estado === 200 && f2.json.datos.snapshots_pendientes === 0 && (await flag()).snapshots_pendientes === false && sn.length === 2 && sn[0].i === 20 && sn[0].f === 15 && sn[1].i === 15 && sn[1].f === 10, JSON.stringify([f2.json && f2.json.datos, sn]));
+    // R2-9: anular con un empleado ocupado
+    const lock4 = await pg.connect();
+    await lock4.query("SELECT pg_advisory_lock(4217, $1)", [SN2]);
+    const an9 = await http(b, "POST", "/api/vacaciones/historico/anular", T, { lote_id: m5.lote, confirmar: true });
+    await lock4.query("SELECT pg_advisory_unlock(4217, $1)", [SN2]);
+    lock4.release();
+    ok("R2-9: anular con un empleado ocupado = 409 con mensaje de empleado (no 'otra importación')", an9.estado === 409 && /uno de los empleados/.test(an9.json.mensaje), JSON.stringify(an9.json));
+    // R2-3: dos reprocesos simultáneos: el candado de BASE deja pasar a uno y el otro recibe 409 (ninguno 500) y todo termina consistente
+    const dos = await Promise.all([http(b, "POST", "/api/vacaciones/historico/quincenas", T, {}), http(b, "POST", "/api/vacaciones/historico/quincenas", U.super_admin.token, {})]);
+    ok("R2-3: dos reprocesos simultáneos: 200 y/o 409, nunca 500", dos.every((x) => x.estado === 200 || x.estado === 409), JSON.stringify(dos.map((x) => x.estado)));
+    // R2-3 con candado de BASE: otra "réplica" (conexión propia) tiene el candado de reproceso -> 409 inmediato
+    const rep = await pg.connect();
+    await rep.query("SELECT pg_advisory_lock(4801, 2)");
+    const t409 = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
+    await rep.query("SELECT pg_advisory_unlock(4801, 2)");
+    rep.release();
+    ok("R2-3: con el candado de reproceso en OTRA sesión/réplica = 409 'reproceso en curso' (serializa por BD, no por proceso)", t409.estado === 409 && /reproceso de quincenas en curso/.test(t409.json.mensaje), JSON.stringify(t409));
+
+    seccion("Tandas y tiempos (R2-4): 70 empleados x 14 quincenas con el motor real");
+    await q("UPDATE asistencia_parametros SET valor='2026-01-01' WHERE clave='analisis_desde'");
+    const emp70 = [];
+    for (let k = 1; k <= 70; k++) emp70.push((await q("INSERT INTO empleados (nombre, apellido_paterno, numero_nomina, estatus, fecha_ingreso, departamento_id) VALUES ('P','P',$1,'activo','2020-01-01',$2) RETURNING id", [`P${k}`, S.d])).rows[0].id);
+    let tp = Date.now();
+    const rr = await Motor.recalcular({ desde: "2026-01-01", hasta: "2026-07-31", usuarioId: U.rh_admin.id, esperaMs: 3000 });
+    const msCalc = Date.now() - tp;
+    const quin = (await q("SELECT id, to_char(fecha_inicio,'YYYY-MM-DD') AS fi FROM asistencia_periodos WHERE fecha_inicio >= '2026-01-01' AND fecha_inicio < '2026-08-01' ORDER BY fecha_inicio")).rows;
+    tp = Date.now();
+    for (const qq of quin) { const c = await Motor.cerrarPeriodo({ id: qq.id, usuarioId: U.rh_admin.id, esperaMs: 3000 }); if (c.codigo !== "ok") console.log("   (aviso) no cerró", qq.fi, c.codigo); }
+    const msCierre = Date.now() - tp;
+    console.log(`   Motor: recalcular ene-jul 2026 (${rr.empleados} empleados, ${quin.length} quincenas) = ${msCalc} ms; cerrar las ${quin.length} = ${msCierre} ms`);
+    const filas70 = [];
+    quin.forEach((qq, ki) => { for (let e = 0; e < 5; e++) { const d = new Date(`${qq.fi}T12:00:00Z`); d.setUTCDate(d.getUTCDate() + 2 + e); while ([0, 6].includes(d.getUTCDay())) d.setUTCDate(d.getUTCDate() + 1); const iso = d.toISOString().slice(0, 10); filas70.push({ _fila: filas70.length + 2, numero_nomina: `P${e + 1 + 5 * (ki % 14)}`, fecha_inicial: iso, fecha_final: iso }); } });
+    const impP = await importarArchivo(b, T, filas70, { quincenas: false });
+    ok(`se cargaron ${filas70.length} filas que tocan ${quin.length} quincenas cerradas`, impP.resp.every((x) => x.estado === 200) && impP.v.json.datos.quincenas.length === quin.length, JSON.stringify(impP.v.json.datos.resumen));
+    const tiempos = [];
+    let ultimo;
+    for (let i = 0; i < 10; i++) {
+      const ti = Date.now();
+      ultimo = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, { lote_id: impP.lote });
+      tiempos.push(Date.now() - ti);
+      if (ultimo.estado !== 200 || !ultimo.json.datos.pendientes) break;
+    }
+    console.log(`   /quincenas por tandas de 3: ${tiempos.length} llamadas, ms por llamada = ${tiempos.join(", ")} (máximo ${Math.max(...tiempos)} ms)`);
+    ok("R2-4: 14 quincenas se reprocesan en ceil(14/3)=5 tandas, cada una bien por debajo de los 60 s del proxy", tiempos.length === 5 && Math.max(...tiempos) < 30000 && ultimo.json.datos.pendientes === false && ultimo.json.datos.quincenas.every((x) => x.resultado === "cerrada"), JSON.stringify(tiempos));
+    await q("UPDATE asistencia_parametros SET valor='2026-09-01' WHERE clave='analisis_desde'");
 
     seccion("Migración sobre un entorno con solicitudes previas");
     ok("las solicitudes previas conservan origen 'solicitud'", (await cuenta("origen='solicitud'")) >= 1);

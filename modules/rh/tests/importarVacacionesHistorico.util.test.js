@@ -103,6 +103,54 @@ describe("reporte de quincenas y extras de lote", () => {
   });
 });
 
+describe("reproceso por tandas (R2-4)", () => {
+  const tanda = (cerradas, pendientes, extra = {}) => ({
+    pendientes: pendientes > 0,
+    quincenas: [...Array.from({ length: cerradas }, (_, i) => ({ id: i, resultado: "cerrada", actuada: true })), ...Array.from({ length: pendientes }, (_, i) => ({ id: 100 + i, resultado: "pendiente", actuada: false }))],
+    ...extra,
+  });
+  const esperaFalsa = () => jest.fn(async () => {});
+  it("itera hasta que no queden pendientes y reporta progreso", async () => {
+    const llamadas = [tanda(3, 5), tanda(3, 2), tanda(2, 0)];
+    const alProgreso = jest.fn();
+    const r = await U.reprocesarHastaTerminar({ llamar: async () => llamadas.shift(), esperar: esperaFalsa(), alProgreso });
+    expect(r.pendientes).toBe(false);
+    expect(alProgreso.mock.calls.map((c) => [c[0].cerradas, c[0].pendientes])).toEqual([[3, 5], [6, 2], [8, 0]]);
+    expect(U.textoProgreso(alProgreso.mock.calls[0][0])).toBe("Reprocesando quincenas… 3 cerradas de nuevo, 5 pendientes");
+  });
+  it("sin avance (nada se cerró en la tanda: motor ocupado, abierta por RH) NO insiste: devuelve lo pendiente", async () => {
+    const llamar = jest.fn(async () => ({ pendientes: true, quincenas: [{ id: 1, resultado: "ocupado", actuada: true }] }));
+    const r = await U.reprocesarHastaTerminar({ llamar, esperar: esperaFalsa() });
+    expect(llamar).toHaveBeenCalledTimes(1);
+    expect(r.pendientes).toBe(true);
+  });
+  it("tolera 504/502/409/red: espera y reintenta SIN contar como fallo del reproceso; no tolera otros errores", async () => {
+    const esperar = esperaFalsa();
+    const errores = [Object.assign(new Error("x"), { status: 504 }), Object.assign(new Error("y"), { name: "SyntaxError" }), Object.assign(new Error("z"), { status: 409 })];
+    const llamar = jest.fn(async () => { if (errores.length) throw errores.shift(); return tanda(1, 0); });
+    const alProgreso = jest.fn();
+    const r = await U.reprocesarHastaTerminar({ llamar, esperar, alProgreso });
+    expect(r.pendientes).toBe(false);
+    expect(esperar).toHaveBeenCalledTimes(3);
+    expect(esperar).toHaveBeenCalledWith(5000);
+    expect(alProgreso.mock.calls.filter((c) => c[0].esperando)).toHaveLength(3);
+    expect(U.textoProgreso({ esperando: true })).toMatch(/no se duplica nada/);
+    await expect(U.reprocesarHastaTerminar({ llamar: async () => { throw Object.assign(new Error("permiso"), { status: 403 }); }, esperar })).rejects.toThrow("permiso");
+  });
+  it("tras demasiados fallos transitorios seguidos se rinde con el error (queda el botón de reintento)", async () => {
+    const llamar = jest.fn(async () => { throw Object.assign(new Error("tiempo"), { status: 504 }); });
+    await expect(U.reprocesarHastaTerminar({ llamar, esperar: esperaFalsa() })).rejects.toThrow("tiempo");
+    expect(llamar).toHaveBeenCalledTimes(U.MAX_FALLOS_SEGUIDOS + 1);
+  });
+  it("esErrorTransitorio y huboAvance", () => {
+    expect(U.esErrorTransitorio({ status: 504 })).toBe(true);
+    expect(U.esErrorTransitorio({ status: 400 })).toBe(false);
+    expect(U.esErrorTransitorio(null)).toBe(false);
+    expect(U.huboAvance({ quincenas: [{ actuada: false, resultado: "cerrada" }] })).toBe(false);
+    expect(U.huboAvance({ quincenas: [{ actuada: true, resultado: "cerrada" }] })).toBe(true);
+  });
+});
+
 describe("pantallas", () => {
   const pagina = leerFront("pages/VacacionesListadoPage.jsx");
   const dialogo = leerFront("components/ImportarVacacionesHistoricoDialogo.jsx");
@@ -113,7 +161,7 @@ describe("pantallas", () => {
     expect(iDialogo).toBeGreaterThan(-1);
     expect(pagina.indexOf("cargando ? (")).toBeGreaterThan(iDialogo); // el diálogo va FUERA del bloque condicional de la tabla
     expect(pagina).toMatch(/onImportado=\{\(\) => \{ cargar\(\); \}\}/);
-    expect(pagina).toMatch(/onCerrar=\{\(\) => setMostrarHistorico\(false\)\}/);
+    expect(pagina).toMatch(/onCerrar=\{\(\) => \{ setMostrarHistorico\(false\); setVersionPendientes/);
   });
   it("las solicitudes históricas se rotulan 'Histórico' en el listado", () => {
     expect(pagina).toMatch(/sol\.origen === "historico"/);
@@ -123,19 +171,31 @@ describe("pantallas", () => {
     expect(dialogo).toMatch(/verificar=\{verificar\}/);
     expect(dialogo).toMatch(/'\/vacaciones\/historico\/verificar'/);
     expect(dialogo).toMatch(/'\/vacaciones\/historico\/importar'/);
-    expect(dialogo).toMatch(/'\/vacaciones\/historico\/quincenas'/);
+    expect(leerFront("services/vacacionesHistorico.service.js")).toMatch(/"\/vacaciones\/historico\/quincenas"/);
     expect(dialogo).toMatch(/lote_id: loteId\.current, confirmar: true/);
     expect(dialogo).toMatch(/alTerminar=/);
     expect(dialogo).not.toMatch(/\/anular/); // anular es una acción de operación (documentada), no un botón del importador
   });
+  it("R2-1: el listado de RH muestra un aviso PERSISTENTE de quincenas pendientes (consulta ligera) con reintento, fuera del diálogo", () => {
+    const aviso = leerFront("components/AvisoHistoricoPendiente.jsx");
+    expect(pagina).toMatch(/\{esAdmin && <AvisoHistoricoPendiente version=\{versionPendientes\} \/>\}/);
+    expect(pagina.indexOf("<AvisoHistoricoPendiente")).toBeLessThan(pagina.indexOf("cargando ? ("));
+    expect(aviso).toMatch(/consultarPendientes\(\)/);
+    expect(aviso).toMatch(/Quincenas pendientes de reproceso/);
+    expect(aviso).toMatch(/Reintentar quincenas pendientes/);
+    expect(aviso).toMatch(/reprocesarQuincenasPendientes\(null,/);
+    expect(leerFront("services/vacacionesHistorico.service.js")).toMatch(/"\/vacaciones\/historico\/pendientes"/);
+  });
+  it("R2-10: con error en el paso final NO se muestra 'Ninguna quincena cerrada necesitó recalcularse'", () => {
+    expect(dialogo).toMatch(/quincenas\.length === 0 \? \(!error && <p/);
+  });
   it("M-2: el diálogo ofrece 'Reintentar quincenas pendientes' en el resultado (con el lote) y como banner de la vista previa (todos los lotes), con tiempo máximo", () => {
     expect(dialogo).toMatch(/Reintentar quincenas pendientes/);
     expect(dialogo).toMatch(/function BannerPendientes/);
-    expect(dialogo).toMatch(/datos\.quincenas_pendientes > 0 && <BannerPendientes/);
-    expect(dialogo).toMatch(/reprocesarQuincenas\(null\)/); // sin lote: lo pendiente de todos
-    expect(dialogo).toMatch(/reprocesarQuincenas\(loteId\)/);
-    expect(dialogo).toMatch(/TIEMPO_MAXIMO_QUINCENAS_MS = 120000/);
-    expect(dialogo).toMatch(/conTiempo\(reprocesarQuincenas\(loteId\.current\)/);
+    expect(dialogo).toMatch(/datos\.snapshots_pendientes > 0\) && <BannerPendientes/);
+    expect(dialogo).toMatch(/reprocesarQuincenasPendientes\(null,/); // sin lote: lo pendiente de todos
+    expect(dialogo).toMatch(/reprocesarQuincenasPendientes\(loteId, setProgreso\)/);
+    expect(dialogo).toMatch(/reprocesarQuincenasPendientes\(loteId\.current\)/);
   });
   it("ImportadorArchivo: alTerminar corre tras los lotes, un fallo no oculta el resultado y 'extra' se pinta con vistaExtra", () => {
     const f = leerPortal("components/ImportadorArchivo.jsx");

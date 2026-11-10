@@ -38,6 +38,7 @@ function crearCliente({ existentes = [], insertar, fallaEn, quincenas = [] } = {
       if (/FROM tabla_calculo_vacaciones/.test(q)) return { rows: [{ anios_inicio: 1, anios_fin: 5, dias_vacaciones: 20 }] };
       if (/^INSERT INTO solicitudes_vacaciones/.test(q)) return insertar ? insertar(params) : { rows: [{ id: siguienteId++ }] };
       if (/FROM vacaciones_historico_quincenas/.test(q)) return { rows: [{ n: 3 }] };
+      if (/FROM vacaciones_historico_lotes/.test(q)) return { rows: [{ n: 1 }] };
       if (/FROM asistencia_parametros/.test(q)) return { rows: [{ valor: "2026-09-01" }] };
       if (/FROM asistencia_periodos p/.test(q)) return { rows: quincenas };
       if (/^UPDATE solicitudes_vacaciones SET estatus = 'rechazado'/.test(q)) return { rows: [{ id: 5, empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14", dias_a_disfrutar: 5 }] };
@@ -161,6 +162,15 @@ describe("aplicar: quincenas, auditoría y bloqueos", () => {
     expect(qs.indexOf("COMMIT")).toBeGreaterThan(iAud);
     expect(mockCliente.sentencias[iReg].params).toEqual([LOTE, [4]]);
   });
+  it("deja el paso de snapshots del lote como PENDIENTE (persistido) dentro de la misma transacción", async () => {
+    mockCliente = crearCliente();
+    await Modelo.aplicar(normales, 1, LOTE, { ahora: AHORA });
+    const qs = mockCliente.sentencias;
+    const i = qs.findIndex((x) => /^INSERT INTO vacaciones_historico_lotes/.test(x.q));
+    expect(i).toBeGreaterThan(-1);
+    expect(qs[i].q).toMatch(/DO UPDATE SET snapshots_pendientes = TRUE/);
+    expect(qs.findIndex((x) => x.q === "COMMIT")).toBeGreaterThan(i);
+  });
   it("si la auditoría falla, ROLLBACK de todo el lote y se relanza el error (falla ruidosa)", async () => {
     mockCliente = crearCliente();
     await expect(Modelo.aplicar(normales, 1, LOTE, { ahora: AHORA, auditar: async () => { throw new Error("auditoria rota"); } })).rejects.toThrow("auditoria rota");
@@ -182,6 +192,7 @@ describe("recalcularSnapshots (paso final, M-3)", () => {
   it("con 4801 y 4217 por empleado recalcula en orden cronológico por empleado/periodo sobre TODO el lote, partiendo de lo aprobado fuera del lote", async () => {
     mockCliente = crearCliente();
     await Modelo.recalcularSnapshots(LOTE);
+    expect(mockCliente.sentencias.some((x) => /^INSERT INTO vacaciones_historico_lotes[\s\S]*FALSE\)/.test(x.q))).toBe(true); // marca el lote como resuelto en la misma tx
     const upd = mockCliente.sentencias.find((x) => /^WITH l AS/.test(x.q));
     expect(upd.params).toEqual([LOTE]);
     expect(upd.q).toMatch(/PARTITION BY l\.empleado_id, l\.periodo ORDER BY l\.fecha_inicial, l\.id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING/);
@@ -206,6 +217,7 @@ describe("vistaPrevia", () => {
     expect(r.filas.every((f) => typeof f.huella === "string")).toBe(true);
     expect(r.quincenas).toEqual([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15" }]);
     expect(r.resumen).toMatchObject({ crear: 2, quincenas_a_reabrir: 1, registros: 2 });
+    expect(r.snapshots_pendientes).toBe(1);
     expect(r.quincenas_pendientes).toBe(3); // quincenas de importaciones anteriores por reintentar (banner de la pantalla)
     expect(r.analisis_desde).toBe("2026-09-01");
     expect(mockCliente.liberado).toBe(1);
@@ -237,6 +249,19 @@ describe("vistaPrevia", () => {
     expect(q.q).toMatch(/EXISTS \( SELECT 1 FROM asistencia_diaria d/);
     expect(q.params[3]).toBe("2026-09-01");
     expect(q.params[0]).toEqual([3, 7]);
+  });
+});
+
+describe("R2-9 y pendientes", () => {
+  it("anularLote traduce el 55P03 de un empleado ocupado a 409 con el mensaje de empleado (no 'otra importación')", async () => {
+    mockCliente = crearCliente({ fallaEn: (q, p) => (/pg_advisory_xact_lock/.test(q) && p[0] === 4217 ? Object.assign(new Error("t"), { code: "55P03" }) : null) });
+    await expect(Modelo.anularLote(LOTE)).rejects.toMatchObject({ estado: 409, message: Modelo.MENSAJE_EMPLEADO_OCUPADO });
+    expect(mockCliente.sentencias.map((x) => x.q)).toContain("ROLLBACK");
+  });
+  it("lotesConSnapshotsPendientes y pendientes() son consultas ligeras de solo lectura", async () => {
+    mockPool = async (sql) => (/lote_importacion FROM vacaciones_historico_lotes/.test(sql) ? { rows: [{ lote_importacion: LOTE }] } : { rows: [{ n: 4 }] });
+    await expect(Modelo.lotesConSnapshotsPendientes()).resolves.toEqual([LOTE]);
+    await expect(Modelo.pendientes()).resolves.toEqual({ quincenas: 4, snapshots: 4 });
   });
 });
 

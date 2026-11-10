@@ -5,8 +5,9 @@ import {
   COLUMNAS_HISTORICO, FILAS_EJEMPLO_HISTORICO, NOMBRE_PLANTILLA_HISTORICO, MAX_FILAS_HISTORICO, MAX_BYTES_ARCHIVO_HISTORICO,
   ETIQUETAS_RESULTADO_HISTORICO, AVISO_IMPORTACION_HISTORICO, ETIQUETAS_ESTADO_HISTORICO, TIPO_CHIP_ESTADO_HISTORICO, ETIQUETAS_QUINCENA,
   resumirVerificacion, detalleFilaVerificacion, rangoDeFila, textoBotonAplicar, filasParaServidor, huellasDeVerificacion,
-  resumirQuincenas, sumarExtrasLote,
+  resumirQuincenas, sumarExtrasLote, textoProgreso,
 } from '../utils/importarVacacionesHistorico';
+import { reprocesarQuincenasPendientes } from '../services/vacacionesHistorico.service';
 
 const chip = (tipo) => ({
   display: 'inline-block', padding: '0.15rem 0.55rem', borderRadius: '12px', fontSize: '0.75rem', fontWeight: 600,
@@ -21,39 +22,28 @@ const th = {
 const td = { padding: '0.5rem 0.75rem', borderBottom: '1px solid var(--color-borde)', fontSize: '0.85rem', overflowWrap: 'anywhere' };
 const nota = { padding: '0.6rem 0.9rem', background: 'var(--color-advertencia-suave)', borderLeft: '4px solid var(--color-advertencia)', color: 'var(--color-texto)', fontSize: '0.85rem', margin: '0 0 0.75rem', overflowWrap: 'anywhere' };
 
-// Reproceso (o reintento) de quincenas: con lote_id = ese lote; sin él, lo pendiente de TODOS los lotes
-async function reprocesarQuincenas(loteId) {
-  const resp = await solicitar('/vacaciones/historico/quincenas', { method: 'POST', body: JSON.stringify(loteId ? { lote_id: loteId } : {}) });
-  if (!resp || !resp.exito) throw new Error((resp && resp.mensaje) || 'Error al reprocesar las quincenas');
-  return resp.datos.quincenas;
-}
-// El paso final no puede colgar el diálogo: pasado este tiempo se avisa y queda el botón de reintento (el servidor sigue y es idempotente)
-const TIEMPO_MAXIMO_QUINCENAS_MS = 120000;
-const conTiempo = (promesa, ms) => new Promise((resolver, rechazar) => {
-  const t = setTimeout(() => rechazar(new Error('El reproceso de quincenas tarda más de lo esperado; puede seguir en el servidor. Usa "Reintentar quincenas pendientes" en unos minutos')), ms);
-  promesa.then((v) => { clearTimeout(t); resolver(v); }, (e) => { clearTimeout(t); rechazar(e); });
-});
-
 const fmt = (t) => `${t.slice(8, 10)}/${t.slice(5, 7)}/${t.slice(0, 4)}`;
 
-// Quincenas que una importación anterior dejó pendientes, ocupadas o abiertas: reintento sin importar nada
-function BannerPendientes({ cuantas }) {
-  const [estado, setEstado] = useState({ trabajando: false, quincenas: null, error: '' });
+// Quincenas (o snapshots) que una importación anterior dejó pendientes: reintento por tandas sin importar nada
+function BannerPendientes({ cuantas, snapshots }) {
+  const [estado, setEstado] = useState({ trabajando: false, datos: null, error: '', progreso: null });
   async function reintentar() {
-    setEstado({ trabajando: true, quincenas: null, error: '' });
+    setEstado({ trabajando: true, datos: null, error: '', progreso: null });
     try {
-      setEstado({ trabajando: false, quincenas: await conTiempo(reprocesarQuincenas(null), TIEMPO_MAXIMO_QUINCENAS_MS), error: '' });
+      const datos = await reprocesarQuincenasPendientes(null, (p) => setEstado((e) => ({ ...e, progreso: p })));
+      setEstado({ trabajando: false, datos, error: '', progreso: null });
     } catch (e) {
-      setEstado({ trabajando: false, quincenas: null, error: e.message });
+      setEstado({ trabajando: false, datos: null, error: e.message, progreso: null });
     }
   }
-  const r = estado.quincenas ? resumirQuincenas(estado.quincenas) : null;
+  const r = estado.datos ? resumirQuincenas(estado.datos.quincenas) : null;
   return (
     <div role="note" style={nota}>
-      Hay {cuantas} {cuantas === 1 ? 'quincena' : 'quincenas'} de asistencia que una importación anterior dejó pendientes, ocupadas o ABIERTAS.{' '}
+      Hay {cuantas} {cuantas === 1 ? 'quincena' : 'quincenas'} de asistencia{snapshots > 0 ? ` y ${snapshots} ${snapshots === 1 ? 'lote' : 'lotes'} con saldos por recalcular` : ''} que una importación anterior dejó pendientes, ocupadas o ABIERTAS.{' '}
       <button type="button" onClick={reintentar} disabled={estado.trabajando} style={{ cursor: 'pointer' }}>
         {estado.trabajando ? 'Reprocesando…' : 'Reintentar quincenas pendientes'}
       </button>
+      {estado.trabajando && <div role="status">{textoProgreso(estado.progreso)}</div>}
       {r && <div role="status">Resultado: {r.cerradas} cerradas de nuevo, {r.pendientes} siguen pendientes o abiertas.</div>}
       {estado.error && <div role="alert">{estado.error}</div>}
     </div>
@@ -74,7 +64,7 @@ function VistaVerificacion({ datos }) {
         {r.futuras > 0 && <span style={chip('warn')}>{r.futuras} futuras</span>}
         {r.saldoNegativo > 0 && <span style={chip('warn')}>{datos.resumen ? datos.resumen.empleados_saldo_negativo : r.saldoNegativo} empleados con saldo negativo</span>}
       </div>
-      {datos && datos.quincenas_pendientes > 0 && <BannerPendientes cuantas={datos.quincenas_pendientes} />}
+      {datos && (datos.quincenas_pendientes > 0 || datos.snapshots_pendientes > 0) && <BannerPendientes cuantas={datos.quincenas_pendientes} snapshots={datos.snapshots_pendientes} />}
       {quincenas.length > 0 && (
         <p role="note" style={nota}>
           Se reabrirán, recalcularán y volverán a cerrar {quincenas.length} {quincenas.length === 1 ? 'quincena cerrada' : 'quincenas cerradas'} de asistencia:{' '}
@@ -116,15 +106,18 @@ function VistaExtra({ extra, loteId }) {
   const [quincenas, setQuincenas] = useState(extra.quincenas || []);
   const [error, setError] = useState(extra.error || '');
   const [trabajando, setTrabajando] = useState(false);
+  const [progreso, setProgreso] = useState(null);
   async function reintentar() {
     setTrabajando(true);
     setError('');
     try {
-      setQuincenas(await conTiempo(reprocesarQuincenas(loteId), TIEMPO_MAXIMO_QUINCENAS_MS));
+      const datos = await reprocesarQuincenasPendientes(loteId, setProgreso);
+      setQuincenas(datos.quincenas);
     } catch (e) {
       setError(e.message);
     } finally {
       setTrabajando(false);
+      setProgreso(null);
     }
   }
   const r = resumirQuincenas(quincenas);
@@ -135,9 +128,10 @@ function VistaExtra({ extra, loteId }) {
   );
   return (
     <div style={{ marginBottom: '1rem', fontSize: '0.875rem', color: 'var(--color-texto)', overflowWrap: 'anywhere' }}>
-      {error && <p role="alert" style={{ ...nota, background: 'var(--color-error-suave)', borderLeftColor: 'var(--color-error)' }}>No se pudieron reprocesar las quincenas cerradas: {error}. Lo cargado quedó guardado y el reproceso se puede reintentar.</p>}
+      {error && <p role="alert" style={{ ...nota, background: 'var(--color-error-suave)', borderLeftColor: 'var(--color-error)' }}>No se pudieron reprocesar las quincenas cerradas: {error}. Lo cargado quedó guardado y el reproceso se puede reintentar (no se duplica nada).</p>}
+      {trabajando && <p role="status" style={{ margin: '0 0 0.5rem' }}>{textoProgreso(progreso)}</p>}
       {extra.dias > 0 && <p style={{ margin: '0 0 0.5rem' }}><strong>{extra.dias}</strong> días hábiles cargados{extra.futuras > 0 ? `, ${extra.futuras} filas con fechas futuras` : ''}{extra.negativos > 0 ? `, ${extra.negativos} empleados con saldo negativo` : ''}.</p>}
-      {quincenas.length === 0 ? <p style={{ margin: 0 }}>Ninguna quincena cerrada de asistencia necesitó recalcularse.</p> : (
+      {quincenas.length === 0 ? (!error && <p style={{ margin: 0 }}>Ninguna quincena cerrada de asistencia necesitó recalcularse.</p>) : (
         <>
           <p role={r.pendientes ? 'alert' : undefined} style={{ margin: '0 0 0.25rem', fontWeight: 600 }}>
             Quincenas de asistencia: {r.cerradas} recalculadas y cerradas de nuevo{r.abiertas ? `, ${r.abiertas} ABIERTAS` : ''}{r.pendientes - r.abiertas > 0 ? `, ${r.pendientes - r.abiertas} sin tocar` : ''}.
@@ -193,11 +187,11 @@ export default function ImportarVacacionesHistoricoDialogo({ onCerrar, onImporta
         if (resp && resp.exito) extras.current = sumarExtrasLote(extras.current, resp.datos);
         return resp;
       }}
-      textoAlTerminar="Recalculando quincenas cerradas de asistencia…"
+      textoAlTerminar="Recalculando saldos y quincenas cerradas de asistencia (por tandas)…"
       alTerminar={async () => {
-        const quincenas = await conTiempo(reprocesarQuincenas(loteId.current), TIEMPO_MAXIMO_QUINCENAS_MS);
+        const datos = await reprocesarQuincenasPendientes(loteId.current);
         const e = extras.current || { dias: 0, futuras: 0, empleados_saldo_negativo: [] };
-        return { quincenas, dias: e.dias, futuras: e.futuras, negativos: e.empleados_saldo_negativo.length };
+        return { quincenas: datos.quincenas, dias: e.dias, futuras: e.futuras, negativos: e.empleados_saldo_negativo.length };
       }}
       vistaExtra={(extra) => <VistaExtra extra={extra} loteId={loteId.current} />}
       onExito={() => { if (onImportado) onImportado(); }}

@@ -219,9 +219,11 @@ const HistoricoModel = {
         const loteId = crypto.randomUUID();
         const ahoraMs = Date.now();
         const pend = await cliente.query("SELECT COUNT(*)::int AS n FROM vacaciones_historico_quincenas WHERE estado <> ALL($1::text[])", [["cerrada", "omitida"]]);
+        const pendSnap = await cliente.query("SELECT COUNT(*)::int AS n FROM vacaciones_historico_lotes WHERE snapshots_pendientes");
         return {
           lote_id: loteId,
           quincenas_pendientes: pend.rows[0].n,
+          snapshots_pendientes: pendSnap.rows[0] ? pendSnap.rows[0].n : 0,
           analisis_desde: desde,
           resumen: { ...resumirPlan(plan), quincenas_a_reabrir: quincenas.length },
           filas: plan.map((r, i) => filaPublica(r, { fila: filas[i].fila, usuarioId, loteId, ahoraMs })),
@@ -315,6 +317,12 @@ const HistoricoModel = {
       // Quincenas cerradas que tocan lo recién cargado: se registran DENTRO de la transacción (si se confirma el lote, queda el pendiente)
       const desde = await analisisDesde(cliente);
       await registrarQuincenas(cliente, loteId, await quincenasAfectadas(cliente, segmentosDelPlan(plan), desde));
+      // El paso final de snapshots del lote queda pendiente (persistido: se repara sin conocer el lote)
+      await cliente.query(
+        `INSERT INTO vacaciones_historico_lotes (lote_importacion) VALUES ($1::uuid)
+         ON CONFLICT (lote_importacion) DO UPDATE SET snapshots_pendientes = TRUE, fecha_actualizacion = NOW()`,
+        [loteId],
+      );
       // Auditoría en la MISMA transacción: si falla, el lote entero se deshace (no hay altas aprobadas sin traza)
       if (auditar) await auditar(cliente, { plan, creadas });
       await cliente.query("COMMIT");
@@ -386,6 +394,11 @@ const HistoricoModel = {
            IS DISTINCT FROM (c.disfrutados, c.dias_periodo - c.disfrutados, c.dias_periodo - c.disfrutados - c.dias_a_disfrutar)`,
         [loteId],
       );
+      await cliente.query(
+        `INSERT INTO vacaciones_historico_lotes (lote_importacion, snapshots_pendientes) VALUES ($1::uuid, FALSE)
+         ON CONFLICT (lote_importacion) DO UPDATE SET snapshots_pendientes = FALSE, fecha_actualizacion = NOW()`,
+        [loteId],
+      );
       await cliente.query("COMMIT");
       transaccion = false;
       return r.rowCount;
@@ -396,6 +409,22 @@ const HistoricoModel = {
       cliente.release(errorLiberar);
       liberarCupo();
     }
+  },
+
+  /** Lotes con el paso de snapshots pendiente (uno dado, o todos): ids. */
+  async lotesConSnapshotsPendientes(loteId = null) {
+    const r = await grupo.query(
+      "SELECT lote_importacion FROM vacaciones_historico_lotes WHERE snapshots_pendientes AND ($1::uuid IS NULL OR lote_importacion = $1::uuid) ORDER BY fecha_creacion",
+      [loteId],
+    );
+    return r.rows.map((x) => x.lote_importacion);
+  },
+
+  /** Consulta ligera para el aviso persistente de la pantalla: quincenas por reintentar y lotes con snapshots pendientes. */
+  async pendientes() {
+    const q = await grupo.query("SELECT COUNT(*)::int AS n FROM vacaciones_historico_quincenas WHERE estado <> ALL($1::text[])", [["cerrada", "omitida"]]);
+    const s = await grupo.query("SELECT COUNT(*)::int AS n FROM vacaciones_historico_lotes WHERE snapshots_pendientes");
+    return { quincenas: q.rows[0].n, snapshots: s.rows[0].n };
   },
 
   /** Quincenas cerradas que tocan unos segmentos ya guardados (lote o anulación). */
@@ -437,7 +466,12 @@ const HistoricoModel = {
         [loteId],
       );
       for (const { empleado_id: id } of emps.rows) {
-        await cliente.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [ESPACIO_BLOQUEO_EMPLEADO, id]);
+        try {
+          await cliente.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [ESPACIO_BLOQUEO_EMPLEADO, id]);
+        } catch (e) {
+          if (e && e.code === "55P03") throw new ErrorHistorico(409, MENSAJE_EMPLEADO_OCUPADO);
+          throw e;
+        }
       }
       const r = await cliente.query(
         `UPDATE solicitudes_vacaciones

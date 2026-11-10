@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { listarSolicitudes, responderSolicitud } from "../services/vacaciones.service";
 import { mensajeErrorRed } from "../utils/calendarioLaboral";
 import ImportarVacacionesHistoricoDialogo from "../components/ImportarVacacionesHistoricoDialogo";
+import AvisoHistoricoPendiente from "../components/AvisoHistoricoPendiente";
 
 const ESTATUS_CONFIG = {
   pendiente: { etiqueta: "Pendiente", color: "var(--color-advertencia)" },
@@ -91,6 +92,7 @@ export default function VacacionesListadoPage() {
   const [error, setError] = useState(null);
   const [esAdmin, setEsAdmin] = useState(false);
   const [mostrarHistorico, setMostrarHistorico] = useState(false);
+  const [versionPendientes, setVersionPendientes] = useState(0);
 
   const [periodo, setPeriodo] = useState(anioActual);
   const [estatus, setEstatus] = useState("");
@@ -207,7 +209,7 @@ export default function VacacionesListadoPage() {
       </div>
       {mostrarHistorico && (
         <ImportarVacacionesHistoricoDialogo
-          onCerrar={() => setMostrarHistorico(false)}
+          onCerrar={() => { setMostrarHistorico(false); setVersionPendientes((v) => v + 1); }}
           onImportado={() => { cargar(); }}
         />
       )}
@@ -215,6 +217,9 @@ export default function VacacionesListadoPage() {
         {esAdmin ? "Todas las solicitudes del sistema." : "Solicitudes propias y de tu equipo."}
         {total > 0 && ` (${total} registro${total !== 1 ? "s" : ""})`}
       </p>
+
+      {/* Aviso persistente (solo RH) de quincenas/saldos que una importación de histórico dejó por reprocesar */}
+      {esAdmin && <AvisoHistoricoPendiente version={versionPendientes} />}
 
       {avisoRespuesta && (
         <div

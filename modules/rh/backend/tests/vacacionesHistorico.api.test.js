@@ -33,7 +33,7 @@ jest.mock("../../../portal/backend/config/database", () => ({
 }));
 jest.mock("../models/vacacionesHistorico.model", () => {
   class ErrorHistorico extends Error { constructor(estado, m) { super(m); this.estado = estado; } }
-  return { ErrorHistorico, vistaPrevia: jest.fn(), aplicar: jest.fn(), recalcularSnapshots: jest.fn(), anularLote: jest.fn() };
+  return { ErrorHistorico, vistaPrevia: jest.fn(), aplicar: jest.fn(), recalcularSnapshots: jest.fn(), lotesConSnapshotsPendientes: jest.fn(), pendientes: jest.fn(), anularLote: jest.fn() };
 });
 jest.mock("../services/asistencia/reprocesoQuincenas", () => {
   class ErrorReprocesoEnCurso extends Error { constructor() { super("Ya hay un reproceso de quincenas en curso"); this.estado = 409; } }
@@ -71,6 +71,7 @@ const ENDPOINTS = [
   ["/api/vacaciones/historico/quincenas", { lote_id: LOTE }],
   ["/api/vacaciones/historico/anular", { lote_id: LOTE, confirmar: true }],
 ];
+const RUTA_PENDIENTES = "/api/vacaciones/historico/pendientes";
 
 const planCreado = [{ numero: 2, estado: "crear", empleado_id: 7, empleado_nombre: "Ana Prueba", segmentos: [{ estado: "crear", dias: 5 }], avisos: ["saldo negativo en 2025: quedan -2 días (se carga igual)"], futura: true, saldo_negativo: true }];
 
@@ -79,6 +80,9 @@ beforeEach(() => {
   Modelo.vistaPrevia.mockResolvedValue({ lote_id: LOTE, resumen: {}, filas: [], quincenas: [] });
   Modelo.aplicar.mockResolvedValue({ plan: planCreado, creadas: [{ id: 41, empleado_id: 7 }] });
   Modelo.recalcularSnapshots.mockResolvedValue(1);
+  Modelo.lotesConSnapshotsPendientes.mockReset();
+  Modelo.lotesConSnapshotsPendientes.mockResolvedValue([]);
+  Modelo.pendientes.mockResolvedValue({ quincenas: 2, snapshots: 1 });
   Modelo.anularLote.mockResolvedValue([{ id: 41, empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14", dias_a_disfrutar: 5 }]);
   reprocesarQuincenas.mockResolvedValue([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15", resultado: "cerrada", actuada: true }]);
 });
@@ -212,12 +216,26 @@ describe("importar: la vista previa es obligatoria TAMBIÉN en el servidor", () 
   });
 });
 
+describe("pendientes (aviso persistente de la pantalla)", () => {
+  it("GET /historico/pendientes: solo RH (401/403) y devuelve conteos ligeros", async () => {
+    expect((await request(app).get(RUTA_PENDIENTES)).status).toBe(401);
+    for (const rol of ["portal_admin", "rh_empleado", "jefe"]) expect((await con(rol)(request(app).get(RUTA_PENDIENTES))).status).toBe(403);
+    for (const rol of ["rh_admin", "super_admin"]) {
+      const r = await con(rol)(request(app).get(RUTA_PENDIENTES));
+      expect(r.status).toBe(200);
+      expect(r.body.datos).toEqual({ quincenas: 2, snapshots: 1 });
+    }
+  });
+});
+
 describe("quincenas (paso final y reintento)", () => {
   const post = (c) => con("rh_admin")(request(app).post(ENDPOINTS[2][0])).send(c);
   it("400 con lote_id no válido; recalcula los snapshots del lote, reprocesa y audita reapertura, cierre y resumen sin datos personales", async () => {
     expect((await post({ lote_id: "x" })).status).toBe(400);
+    Modelo.lotesConSnapshotsPendientes.mockResolvedValueOnce([LOTE]).mockResolvedValue([]);
     const r = await post({ lote_id: LOTE });
     expect(r.status).toBe(200);
+    expect(Modelo.lotesConSnapshotsPendientes).toHaveBeenCalledWith(LOTE);
     expect(Modelo.recalcularSnapshots).toHaveBeenCalledWith(LOTE);
     expect(r.body.datos).toMatchObject({ pendientes: false, quincenas: [{ id: 4, resultado: "cerrada" }] });
     expect(reprocesarQuincenas.mock.calls[0][0]).toMatchObject({ usuarioId: 1, loteId: LOTE });
@@ -226,11 +244,30 @@ describe("quincenas (paso final y reintento)", () => {
     expect(auditarImportacion.mock.calls[2][3]).toMatchObject({ lote_id: LOTE, quincenas: 1, cerradas_de_nuevo: 1, abiertas_por_fallo: 0, quincena_ids: [4] });
     expect(JSON.stringify(auditarImportacion.mock.calls.map((c) => c.slice(1)))).not.toMatch(/7001|Ana/);
   });
-  it("sin lote_id reintenta lo pendiente de TODOS los lotes (sin recalcular snapshots)", async () => {
+  it("R2-5: sin lote_id reintenta lo pendiente de TODOS los lotes, incluidos los SNAPSHOTS pendientes (estado persistido)", async () => {
+    Modelo.lotesConSnapshotsPendientes.mockResolvedValueOnce(["a", "b"]).mockResolvedValue([]);
     const r = await post({});
     expect(r.status).toBe(200);
-    expect(Modelo.recalcularSnapshots).not.toHaveBeenCalled();
+    expect(Modelo.recalcularSnapshots.mock.calls.map((c) => c[0])).toEqual(["a", "b"]);
     expect(reprocesarQuincenas.mock.calls[0][0].loteId).toBeNull();
+    expect(r.body.datos).toMatchObject({ snapshots_pendientes: 0, snapshots_fallidos: 0, pendientes: false });
+  });
+  it("R2-5: si los snapshots fallan (empleado ocupado) NO se detiene el reproceso de quincenas y se informa que quedan pendientes", async () => {
+    Modelo.lotesConSnapshotsPendientes.mockResolvedValue([LOTE]); // siguen pendientes tras el intento
+    Modelo.recalcularSnapshots.mockRejectedValueOnce(Object.assign(new Error("lock 7001"), { code: "55P03" }));
+    const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const r = await post({ lote_id: LOTE });
+    spy.mockRestore();
+    expect(r.status).toBe(200);
+    expect(reprocesarQuincenas).toHaveBeenCalledTimes(1);
+    expect(r.body.datos).toMatchObject({ snapshots_fallidos: 1, snapshots_pendientes: 1, pendientes: true });
+    expect(JSON.stringify(r.body)).not.toMatch(/7001/);
+  });
+  it("R2-4: responde con la tanda (el servicio limita las quincenas por llamada) y 'pendientes' para que el cliente itere", async () => {
+    reprocesarQuincenas.mockResolvedValue([{ id: 4, resultado: "cerrada", actuada: true }, { id: 5, resultado: "pendiente", actuada: false }]);
+    const r = await post({ lote_id: LOTE });
+    expect(r.body.datos.pendientes).toBe(true);
+    expect(reprocesarQuincenas.mock.calls[0][0]).not.toHaveProperty("maximo"); // el tope vive en el servicio, no lo elige el cliente
   });
   it("una quincena ABIERTA o sin tocar se reporta como pendiente (hay que reintentar) y solo se audita lo que se hizo ahora", async () => {
     reprocesarQuincenas.mockResolvedValue([

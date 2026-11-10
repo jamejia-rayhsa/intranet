@@ -118,6 +118,15 @@ const Controlador = {
     }
   },
 
+  // Consulta ligera (aviso persistente de la pantalla de vacaciones): ¿hay quincenas por reintentar o snapshots pendientes de importaciones anteriores?
+  async pendientes(_req, res) {
+    try {
+      res.json({ exito: true, datos: await Historico.pendientes() });
+    } catch (e) {
+      responderError(res, e, "consultar los pendientes del histórico");
+    }
+  },
+
   // Paso final de un lote (o reintento): recalcula los snapshots de saldo del archivo completo y reprocesa las quincenas PENDIENTES
   // (reabrir -> recalcular -> cerrar) con el estado persistente. Sin lote_id reintenta lo pendiente de TODOS los lotes.
   async quincenas(req, res) {
@@ -125,10 +134,21 @@ const Controlador = {
       const loteId = req.body && req.body.lote_id;
       if (loteId !== undefined && loteId !== null && !esUuid(loteId)) return res.status(400).json({ exito: false, mensaje: "lote_id no válido" });
       const lote = loteId || null;
-      if (lote) await Historico.recalcularSnapshots(lote);
+      // 1. Snapshots pendientes (del lote, o de todos): un fallo (p. ej. empleado ocupado) NO impide reprocesar las quincenas y queda pendiente
+      let snapshotsFallidos = 0;
+      for (const l of await Historico.lotesConSnapshotsPendientes(lote)) {
+        try {
+          await Historico.recalcularSnapshots(l);
+        } catch (e) {
+          snapshotsFallidos++;
+          console.error(`[vacaciones-historico] snapshots del lote: ${describirErrorSql(e)}`);
+        }
+      }
+      const snapshotsPendientes = (await Historico.lotesConSnapshotsPendientes(lote)).length;
+      // 2. Quincenas: como máximo MAX_POR_LLAMADA por petición; el cliente itera mientras `pendientes`
       const quincenas = await reprocesarPendientes({ loteId: lote, usuarioId: usuarioDe(req) });
       await auditarQuincenas(req, lote, quincenas, "IMPORTAR_VAC_QUINC");
-      res.json({ exito: true, datos: { quincenas, pendientes: quedanPendientes(quincenas) } });
+      res.json({ exito: true, datos: { quincenas, pendientes: quedanPendientes(quincenas) || snapshotsPendientes > 0, snapshots_pendientes: snapshotsPendientes, snapshots_fallidos: snapshotsFallidos } });
     } catch (e) {
       responderError(res, e, "reprocesar las quincenas del histórico");
     }

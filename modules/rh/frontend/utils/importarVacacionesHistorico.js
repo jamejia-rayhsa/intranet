@@ -140,3 +140,57 @@ export function sumarExtrasLote(acumulado, datos) {
   (Array.isArray(d.empleados_saldo_negativo) ? d.empleados_saldo_negativo : []).forEach((id) => vistos.add(id));
   return { dias: a.dias + (Number(d.dias) || 0), futuras: a.futuras + (Number(d.futuras) || 0), empleados_saldo_negativo: Array.from(vistos) };
 }
+
+// ---------------------------------------------------------------- reproceso de quincenas por tandas (cada petición procesa unas pocas)
+export const ESPERA_TRANSITORIO_MS = 5000;
+export const MAX_FALLOS_SEGUIDOS = 4;
+export const MAX_ITERACIONES = 40;
+
+// Fallos que NO significan que el reproceso falló: el servidor sigue (504/502/503 del proxy, 409 por reproceso en curso, red cortada, cuerpo HTML).
+// Es seguro reintentar: el servidor usa estado persistido y no duplica nada.
+export function esErrorTransitorio(e) {
+  if (!e) return false;
+  if (e.name === 'SyntaxError' || e.name === 'TypeError') return true;
+  return e.status === 409 || e.status === 502 || e.status === 503 || e.status === 504;
+}
+
+// ¿La tanda avanzó? (alguna quincena se cerró en ESTA llamada). Sin avance no se insiste: lo pendiente pide acción (motor ocupado, quincena abierta por RH...).
+export function huboAvance(datos) {
+  return Boolean(datos && Array.isArray(datos.quincenas) && datos.quincenas.some((q) => q.actuada && q.resultado === 'cerrada'));
+}
+
+/**
+ * Llama a `llamar()` (una tanda) hasta que no queden pendientes, no haya avance o se agoten las iteraciones, tolerando 504/409/red: espera y reintenta
+ * (hasta MAX_FALLOS_SEGUIDOS seguidos). `alProgreso({ iteracion, pendientes, cerradas, esperando })`. Devuelve el último `datos` del servidor.
+ */
+export async function reprocesarHastaTerminar({ llamar, esperar, alProgreso, maxIteraciones }) {
+  const tope = maxIteraciones || MAX_ITERACIONES;
+  let fallos = 0;
+  let ultimo = null;
+  let cerradas = 0;
+  for (let i = 1; i <= tope; i++) {
+    let datos;
+    try {
+      datos = await llamar();
+      fallos = 0;
+    } catch (e) {
+      fallos++;
+      if (!esErrorTransitorio(e) || fallos > MAX_FALLOS_SEGUIDOS) throw e;
+      if (alProgreso) alProgreso({ iteracion: i, esperando: true, pendientes: ultimo ? resumirQuincenas(ultimo.quincenas).pendientes : null, cerradas });
+      await esperar(ESPERA_TRANSITORIO_MS);
+      continue;
+    }
+    ultimo = datos;
+    cerradas += (datos.quincenas || []).filter((q) => q.actuada && q.resultado === 'cerrada').length;
+    if (alProgreso) alProgreso({ iteracion: i, esperando: false, pendientes: resumirQuincenas(datos.quincenas).pendientes, cerradas });
+    if (!datos.pendientes || !huboAvance(datos)) break;
+  }
+  if (!ultimo) throw new Error('No se pudo reprocesar: el servidor no respondió');
+  return ultimo;
+}
+
+export function textoProgreso(p) {
+  if (!p) return 'Reprocesando…';
+  if (p.esperando) return 'El servidor tarda en responder; esperando para reintentar (no se duplica nada)…';
+  return `Reprocesando quincenas… ${p.cerradas} cerradas de nuevo, ${p.pendientes == null ? '?' : p.pendientes} pendientes`;
+}

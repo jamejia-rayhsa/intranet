@@ -81,3 +81,20 @@ BEGIN
     REVOKE ALL ON vacaciones_historico_quincenas FROM anon, authenticated;
   END IF;
 END $$;
+
+-- d) Estado por lote: 'snapshots_pendientes' = falta recalcular dias_pendientes_* del lote (paso final, reintentable sin conocer el lote).
+CREATE TABLE IF NOT EXISTS vacaciones_historico_lotes (
+  lote_importacion UUID PRIMARY KEY,
+  snapshots_pendientes BOOLEAN NOT NULL DEFAULT TRUE,
+  fecha_creacion TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  fecha_actualizacion TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_vac_hist_lotes_pendientes ON vacaciones_historico_lotes(lote_importacion) WHERE snapshots_pendientes;
+ALTER TABLE vacaciones_historico_lotes ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON vacaciones_historico_lotes FROM anon, authenticated;
+  END IF;
+END $$;

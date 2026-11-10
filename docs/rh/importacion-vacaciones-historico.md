@@ -73,14 +73,32 @@ El motor de asistencia solo califica días desde `analisis_desde` (por omisión 
   reporta con su id y fechas. Si el motor está ocupado (esperó 8 s) la quincena **no se toca** y sigue cerrada.
 * **El reproceso es REINTENTABLE.** Al aplicar cada lote (dentro de su transacción) se registran las quincenas afectadas en
   `vacaciones_historico_quincenas` (estado por lote y quincena: `pendiente -> reabriendo -> reabierta -> cerrada`, o `ocupado`, `cerrada_sin_tocar`,
-  `abierta_recalculo`, `abierta_cierre`, `abierta_pendientes`, `omitida`; RLS deny-all). Todo lo que no es `cerrada` ni `omitida` se reintenta con:
-  el botón **"Reintentar quincenas pendientes"** del reporte (ese lote), el **banner de la vista previa** (lo pendiente de TODOS los lotes, aunque se haya
-  cerrado el diálogo o se haya cortado la conexión), `POST /quincenas` (con `lote_id`, o sin él para todos) y `POST /anular` (también con `anuladas: 0`).
-  Un reintento retoma una quincena que la importación dejó abierta con `cerrarPeriodo` (sin reabrirla otra vez); **nunca cierra una quincena que RH tenía
-  abierta** (queda `omitida`). Si el proceso muere entre reabrir y anotarlo, el estado `reabriendo` hace que se retome. El paso final de la pantalla tiene
-  un tiempo máximo de 2 min (luego avisa y deja el botón; el servidor sigue). Un reproceso del mismo lote ya en curso responde 409.
+  `abierta_recalculo`, `abierta_cierre`, `abierta_pendientes`; `omitida` solo si la quincena ya no existe). Todo lo que no es `cerrada` ni `omitida` se reintenta con:
+  el botón **"Reintentar quincenas pendientes"** del reporte (ese lote), el **banner de la vista previa**, el **aviso persistente "Quincenas pendientes de
+  reproceso" en el listado de vacaciones** (consulta ligera `GET /historico/pendientes`, solo RH; se ve aunque se haya cerrado el diálogo o cortado la
+  conexión), `POST /quincenas` (con `lote_id`, o **sin él para todos los lotes**: un clic reprocesa lo pendiente de cualquiera, auditado con `lote_id: "todos"`)
+  y `POST /anular` (también con `anuladas: 0`). Un reintento retoma una quincena que la importación dejó abierta con `cerrarPeriodo` (sin reabrirla otra vez)
+  **solo si `asistencia_periodos.reabierto_motivo` es el motivo automático de la importación**: una quincena abierta por RH (u otro motivo) **nunca se cierra
+  desde aquí, aunque su estado sea `abierta_*`**; queda `pendiente` (no terminal) con el detalle "abierta por otra razón": cuando RH la cierre, el reintento la
+  reabre, recalcula con los datos de todos los lotes y la cierra. Si el proceso muere entre reabrir y anotarlo, el estado `reabriendo` hace que se retome.
+* **Tandas (tiempo acotado por petición).** Cada llamada a `/quincenas` o `/anular` procesa como máximo **3 quincenas** (las de menos intentos primero, para que una
+  atorada no acapare la cola) y devuelve `pendientes`; la pantalla itera sola mostrando el progreso ("N cerradas de nuevo, M pendientes"), **tolera
+  504/502/503/409/red** (espera 5 s y reintenta hasta 4 veces seguidas sin duplicar nada: el estado es persistente) y se detiene si una tanda no avanza (motor ocupado, abierta por RH).
+  No depende de que nginx espere más de 60 s ni se cambió la configuración de nginx. **Un solo reproceso a la vez en todo el sistema**: candado advisory de sesión
+  (4801, clave 2, no el del lote) ante el que el segundo responde 409 "reproceso en curso" (sirve con varias réplicas); el motor sigue serializando con 4501.
+* **Medido** (`scripts/vacaciones/verificar-historico.js`, Postgres 16 desechable, backend y motor reales, 94 empleados simulados, 14 quincenas ene-jul 2026, 70 filas que
+  tocan las 14): recalcular las 14 quincenas ~2.3 s, cerrarlas ~1.9 s, y `/quincenas` por tandas de 3 = **5 llamadas de ~0.6-1.0 s** (máx ~1.0 s). Con una BD y un motor reales más cargados y con
+  datos de producción los tiempos serán mayores: por eso el reproceso va por tandas.
 * `no_cerrar_automatico`: `reabrirPeriodo` lo deja en `true`; la importación guarda el valor previo (`no_cerrar_previo`) y lo **restaura al volver a cerrar**.
   Mientras una quincena queda abierta por un fallo conserva `true` (el auto-cierre no la toma) hasta que el reintento o RH (Asistencia > Periodos) la cierre.
+* **Snapshots pendientes (reintentables).** Cada lote aplicado deja `vacaciones_historico_lotes.snapshots_pendientes = true` hasta que el paso final (`/quincenas`) recalcula
+  los saldos del lote; si ese paso falla (p. ej. un empleado con una alta en curso) las quincenas se reprocesan igual y el pendiente persiste: el reintento **sin lote_id** (aviso del
+  listado o banner) también lo repara. Limitaciones aceptadas (solo de presentación; el saldo mostrado en pantalla es dinámico y correcto): un segundo archivo con fechas anteriores a
+  las de otro ya cargado, o anular un lote, no recalcula los snapshots de las filas de OTROS lotes ni de solicitudes reales del mismo empleado y periodo.
+* **Ventana conocida:** entre que se lee qué quincenas están cerradas y el COMMIT del lote, el cierre automático del motor podría cerrar una quincena recién vencida; quedaría cerrada con
+  datos previos y sin registro pendiente (ventana de milisegundos; con el cierre automático el motor recalcula antes de cerrar). Si se sospecha, anular y reimportar o reabrir a mano.
+* `no_cerrar_previo` guarda el valor del flag al **primer** reabrir de esa fila; si otra reapertura ajena lo dejó en `true` sin restaurar, la quincena se recierra con `true` (efecto menor: el
+  auto-cierre no aplica a una quincena ya cerrada).
 * **Reabrir recalcula a TODOS los empleados de la quincena** (la unidad del motor es la quincena, no el empleado): un cambio posterior de turno o de
   parámetros se aplica a todos al recalcular. La vista previa dice cuántas quincenas se reabrirán; el detalle por empleado no se muestra.
 * Filas anteriores a `analisis_desde` no afectan al motor: no reabren nada.

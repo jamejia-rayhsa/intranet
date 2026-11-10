@@ -181,6 +181,26 @@ async function axe(page, sel) {
     ok("el reintento reabre, recalcula y cierra de nuevo con el motor real", (await q("SELECT estado, veces_reabierto FROM asistencia_periodos WHERE id=$1", [pid])).rows[0].estado === "cerrado" && (await q("SELECT estado FROM vacaciones_historico_quincenas WHERE periodo_id=$1", [pid])).rows[0].estado === "cerrada");
     await page.screenshot({ path: path.join(SC, "cap-hv-reintento.png") });
 
+    console.log("\n== E3. Aviso PERSISTENTE en el listado (R2-1)");
+    await q("INSERT INTO asistencia_periodos (fecha_inicio, fecha_fin, estado, cerrado_en, tipo_cierre) VALUES ('2026-10-16','2026-10-31','cerrado',NOW(),'manual') ON CONFLICT DO NOTHING");
+    const pid2 = (await q("SELECT id FROM asistencia_periodos WHERE fecha_inicio='2026-10-16'")).rows[0].id;
+    await q("INSERT INTO vacaciones_historico_quincenas (lote_importacion, periodo_id, estado) VALUES ($1,$2,'abierta_cierre')", [crypto.randomUUID(), pid2]);
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.reload();
+    await page.getByRole("button", { name: /Importar histórico/ }).waitFor();
+    const aviso = page.getByRole("note").filter({ hasText: "Quincenas pendientes de reproceso" });
+    await aviso.waitFor();
+    ok("el listado muestra el aviso persistente (sin abrir el importador) con el botón de reintento", /1 quincena/.test(await aviso.innerText()) && (await aviso.getByRole("button", { name: "Reintentar quincenas pendientes" }).count()) === 1);
+    await aviso.getByRole("button", { name: "Reintentar quincenas pendientes" }).click();
+    await page.getByText(/Resultado: 1 cerradas de nuevo, 0 siguen pendientes/).waitFor();
+    ok("el reintento (por tandas, motor real) cierra la quincena y el aviso se resuelve", (await q("SELECT estado FROM asistencia_periodos WHERE id=$1", [pid2])).rows[0].estado === "cerrado");
+    await page.reload();
+    await page.getByRole("button", { name: /Importar histórico/ }).waitFor();
+    await dormir(800);
+    ok("tras resolver, el aviso ya no aparece al recargar", (await page.getByText("Quincenas pendientes de reproceso").count()) === 0);
+    await page.getByRole("button", { name: /Importar histórico/ }).click();
+    await dlg.waitFor();
+
     console.log("\n== F. Teclado y móvil");
     await dlg.focus();
     await page.keyboard.press("Escape");
