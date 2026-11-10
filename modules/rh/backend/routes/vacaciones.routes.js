@@ -15,6 +15,14 @@ router.use(authenticateJWT);
 // "RH" para vacaciones = Empleados:edicion (rh_empleado tiene Vacaciones:edicion para solicitar)
 const RH = { opcion: "Vacaciones", opcionRH: "Empleados", tipoRH: "edicion" };
 
+// Importar histórico de vacaciones (solo RH = Empleados:edicion: rh_admin y super_admin). Antes de cualquier ruta con :id.
+const ControladorHistorico = require("../controllers/vacacionesHistorico.controller");
+const soloRH = verificarPermiso("rh", "Empleados", "edicion");
+router.post("/historico/verificar", soloRH, ControladorHistorico.verificar);
+router.post("/historico/importar", soloRH, ControladorHistorico.importar);
+router.post("/historico/quincenas", soloRH, ControladorHistorico.quincenas);
+router.post("/historico/anular", soloRH, ControladorHistorico.anular);
+
 // Carga la solicitud una vez y devuelve su empleado
 const empleadoDeLaSolicitud = async (req) => {
   req.recurso = await SolicitudVacaciones.obtenerPorId(req.params.id);

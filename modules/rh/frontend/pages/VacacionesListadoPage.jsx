@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from "react";
 import { useNavigate } from "react-router-dom";
 import { listarSolicitudes, responderSolicitud } from "../services/vacaciones.service";
 import { mensajeErrorRed } from "../utils/calendarioLaboral";
+import ImportarVacacionesHistoricoDialogo from "../components/ImportarVacacionesHistoricoDialogo";
 
 const ESTATUS_CONFIG = {
   pendiente: { etiqueta: "Pendiente", color: "var(--color-advertencia)" },
@@ -89,6 +90,7 @@ export default function VacacionesListadoPage() {
   const [cargando, setCargando] = useState(true);
   const [error, setError] = useState(null);
   const [esAdmin, setEsAdmin] = useState(false);
+  const [mostrarHistorico, setMostrarHistorico] = useState(false);
 
   const [periodo, setPeriodo] = useState(anioActual);
   const [estatus, setEstatus] = useState("");
@@ -192,7 +194,23 @@ export default function VacacionesListadoPage() {
         >
           ← Nueva solicitud
         </button>
+        {/* Solo RH (Empleados:edicion): el servidor lo exige igual */}
+        {esAdmin && (
+          <button
+            type="button"
+            onClick={() => setMostrarHistorico(true)}
+            style={{ ...estiloInput, cursor: "pointer", fontSize: "0.82rem", marginLeft: "auto" }}
+          >
+            ⬆ Importar histórico
+          </button>
+        )}
       </div>
+      {mostrarHistorico && (
+        <ImportarVacacionesHistoricoDialogo
+          onCerrar={() => setMostrarHistorico(false)}
+          onImportado={() => { cargar(); }}
+        />
+      )}
       <p style={{ color: "var(--color-texto-claro)", marginBottom: "1.25rem", fontSize: "0.9rem" }}>
         {esAdmin ? "Todas las solicitudes del sistema." : "Solicitudes propias y de tu equipo."}
         {total > 0 && ` (${total} registro${total !== 1 ? "s" : ""})`}
@@ -301,7 +319,12 @@ export default function VacacionesListadoPage() {
               <tbody>
                 {solicitudes.map((sol) => (
                   <tr key={sol.id} style={{ borderBottom: "1px solid var(--color-borde)" }}>
-                    <td style={{ padding: "0.5rem 0.75rem" }}>#{sol.id}</td>
+                    <td style={{ padding: "0.5rem 0.75rem" }}>
+                      #{sol.id}
+                      {sol.origen === "historico" && (
+                        <div style={{ fontSize: "0.72rem", color: "var(--color-texto-claro)" }}>Histórico</div>
+                      )}
+                    </td>
                     <td style={{ padding: "0.5rem 0.75rem" }}>
                       {sol.nombre} {sol.apellido_paterno}
                       {sol.departamento && (
