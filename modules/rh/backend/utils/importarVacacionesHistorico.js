@@ -15,6 +15,8 @@ const MAX_NOMINA = 50;
 const AUTORIZA_NOMBRE = "Importación histórica";
 const MOTIVO_REAPERTURA = "Importación de histórico de vacaciones";
 const MAX_SEGMENTOS_DETALLE = 4;
+// Alcance de la carga (decisión 2026-11-10: histórico desde 2025): una fila anterior es error aunque el calendario de ese año esté cargado
+const FECHA_MINIMA = "2025-01-01";
 
 const CURP_RE = /^[A-ZÑ0-9]{18}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -74,11 +76,23 @@ function prepararFilaHistorico(cruda) {
   const rango = validarRango(inicio, fin);
   if (!rango.ok) return { error: rango.mensaje };
 
+  if (inicio < FECHA_MINIMA) return { error: `La fecha inicial es anterior al ${FECHA_MINIMA}: esta importación solo carga el histórico desde 2025` };
+
+  // Columna opcional "Días" (hábiles según el archivo): solo se compara con el cálculo del servidor (advertencia si difiere)
+  const crudaDias = textoSeguro(cruda.dias);
+  if (crudaDias === null || crudaDias.includes("\u0000")) return { error: "Días tiene un valor no válido" };
+  let dias = null;
+  if (crudaDias) {
+    const limpio = /^\d+\.0+$/.test(crudaDias) ? crudaDias.replace(/\.0+$/, "") : crudaDias;
+    if (!/^\d{1,3}$/.test(limpio) || Number(limpio) > 366) return { error: "Días debe ser un número entero entre 0 y 366" };
+    dias = Number(limpio);
+  }
+
   const obs = textoSeguro(cruda.observaciones);
   if (obs === null || obs.includes("\u0000")) return { error: "Observaciones contiene un valor no válido" };
   if (obs.length > MAX_OBSERVACIONES) return { error: `Observaciones excede ${MAX_OBSERVACIONES} caracteres (tiene ${obs.length})` };
 
-  return { fila: { fila: numero, numero_nomina: nomina, curp, fecha_inicial: inicio, fecha_final: fin, observaciones: obs } };
+  return { fila: { fila: numero, numero_nomina: nomina, curp, fecha_inicial: inicio, fecha_final: fin, dias, observaciones: obs } };
 }
 
 /**
@@ -106,10 +120,13 @@ function prepararFilasHistorico(filasCrudas, max) {
 const VIGENCIA_MS = 30 * 60 * 1000;
 const SECRETO_PROCESO = crypto.randomBytes(32);
 const ETIQUETA = "importar-vacaciones-historico-v1";
-const secreto = () => crypto.createHmac("sha256", process.env.SUPABASE_JWT_SECRET || SECRETO_PROCESO).update(ETIQUETA).digest();
+// La clave se DERIVA con etiqueta propia (nunca se firma con el secreto crudo de GoTrue). Un secreto dedicado
+// (VACACIONES_HISTORICO_HUELLA_SECRET) tiene prioridad; sin ninguno, el aleatorio del proceso (fail-closed entre réplicas).
+const secreto = () =>
+  crypto.createHmac("sha256", process.env.VACACIONES_HISTORICO_HUELLA_SECRET || process.env.SUPABASE_JWT_SECRET || SECRETO_PROCESO).update(ETIQUETA).digest();
 
 const carga = (usuarioId, loteId, f) =>
-  JSON.stringify([usuarioId, loteId, f.fila, f.numero_nomina, f.curp, f.fecha_inicial, f.fecha_final, f.observaciones]);
+  JSON.stringify([usuarioId, loteId, f.fila, f.numero_nomina, f.curp, f.fecha_inicial, f.fecha_final, f.dias === undefined || f.dias === null ? null : f.dias, f.observaciones]);
 const firmar = (usuarioId, loteId, f, vence) => crypto.createHmac("sha256", secreto()).update(`${vence}|${carga(usuarioId, loteId, f)}`).digest("hex");
 
 function crearHuella(usuarioId, loteId, fila, ahora = Date.now()) {
@@ -251,6 +268,10 @@ function planificar(filas, ctx) {
     if (piezas.length > 1) avisos.push(`el rango cruza el cambio de año: se carga en ${piezas.length} registros, uno por año natural`);
     for (const s of segmentos) if (s.estado === "sin_habiles") avisos.push(`el tramo ${diaMes(s.inicio)} a ${diaMes(s.fin)} no tiene días hábiles (fin de semana, festivo o descanso): no se carga`);
 
+    if (f.dias !== null && f.dias !== undefined) {
+      const calculados = segmentos.reduce((t, s) => t + s.dias, 0);
+      if (calculados !== f.dias) avisos.push(`el archivo dice ${f.dias} ${f.dias === 1 ? "día" : "días"} y el servidor calculó ${calculados} (festivos y descansos del Calendario): se usa el cálculo del servidor`);
+    }
     const aCrear = segmentos.filter((s) => s.estado === "crear");
     const futura = f.fecha_final > ctx.hoy;
     if (futura) avisos.push(f.fecha_inicial > ctx.hoy ? "fecha futura: se carga como aprobada" : "el rango termina en una fecha futura: se carga como aprobado");
@@ -308,7 +329,7 @@ function resumirPlan(resultados) {
 }
 
 module.exports = {
-  MAX_FILAS_VERIFICAR, MAX_FILAS_APLICAR, MAX_OBSERVACIONES, MAX_SEGMENTOS_DETALLE, AUTORIZA_NOMBRE, MOTIVO_REAPERTURA, VIGENCIA_MS,
+  MAX_FILAS_VERIFICAR, MAX_FILAS_APLICAR, MAX_OBSERVACIONES, FECHA_MINIMA, MAX_SEGMENTOS_DETALLE, AUTORIZA_NOMBRE, MOTIVO_REAPERTURA, VIGENCIA_MS,
   esUuid, sinCeros, prepararFilaHistorico, prepararFilasHistorico, crearHuella, huellaValida, partirPorAnio, antiguedadDelPeriodo,
   planificar, resumirPlan,
 };

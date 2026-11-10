@@ -8,8 +8,8 @@ const leerFront = (...p) => fs.readFileSync(path.join(__dirname, "..", "frontend
 const leerPortal = (...p) => fs.readFileSync(path.join(__dirname, "../../portal/frontend", ...p), "utf8");
 
 describe("plantilla y topes", () => {
-  it("columnas: nómina, CURP (ninguna obligatoria por separado), fechas obligatorias y observaciones opcional", () => {
-    expect(U.COLUMNAS_HISTORICO.map((c) => c.clave)).toEqual(["numero_nomina", "curp", "fecha_inicial", "fecha_final", "observaciones"]);
+  it("columnas: nómina, CURP (ninguna obligatoria por separado), fechas obligatorias, Días y observaciones opcionales", () => {
+    expect(U.COLUMNAS_HISTORICO.map((c) => c.clave)).toEqual(["numero_nomina", "curp", "fecha_inicial", "fecha_final", "dias", "observaciones"]);
     expect(U.COLUMNAS_HISTORICO.filter((c) => c.requerido).map((c) => c.clave)).toEqual(["fecha_inicial", "fecha_final"]);
     expect(U.COLUMNAS_HISTORICO.filter((c) => c.tipo === "fecha").map((c) => c.clave)).toEqual(["fecha_inicial", "fecha_final"]);
   });
@@ -26,7 +26,7 @@ describe("plantilla y topes", () => {
     }
   });
   it("el aviso dice qué hace: aprobadas sin aviso, días hábiles del servidor, año natural, cupo, quincenas y calendario", () => {
-    for (const palabra of ["YA APROBADAS", "días hábiles", "año natural", "cupo", "quincenas ya cerradas", "descansos otorgados"]) {
+    for (const palabra of ["YA APROBADAS", "días hábiles", "año natural", "cupo", "quincenas ya cerradas", "descansos otorgados", "desde el 1 de enero de 2025", "Días", "manda el servidor"]) {
       expect(U.AVISO_IMPORTACION_HISTORICO).toContain(palabra);
     }
   });
@@ -87,12 +87,13 @@ describe("filasParaServidor y huellas", () => {
 });
 
 describe("reporte de quincenas y extras de lote", () => {
-  it("resume cerradas, abiertas (piden acción) y sin tocar", () => {
-    expect(U.resumirQuincenas([{ resultado: "cerrada" }, { resultado: "abierta_recalculo" }, { resultado: "abierta_pendientes" }, { resultado: "ocupado" }, { resultado: "omitida" }]))
-      .toEqual({ total: 5, cerradas: 1, abiertas: 2, sinTocar: 2 });
+  it("resume cerradas, abiertas y sin tocar; 'pendientes' = lo reintentable (todo menos cerrada y omitida)", () => {
+    expect(U.resumirQuincenas([{ resultado: "cerrada" }, { resultado: "abierta_recalculo" }, { resultado: "abierta_pendientes" }, { resultado: "reabierta" }, { resultado: "ocupado" }, { resultado: "omitida" }]))
+      .toEqual({ total: 6, cerradas: 1, abiertas: 3, sinTocar: 2, pendientes: 4 });
+    expect(U.resumirQuincenas([{ resultado: "cerrada" }, { resultado: "omitida" }]).pendientes).toBe(0);
   });
   it("cada resultado del servidor tiene etiqueta y las abiertas lo dicen en mayúsculas", () => {
-    for (const r of ["cerrada", "ocupado", "cerrada_sin_tocar", "abierta_recalculo", "abierta_cierre", "abierta_pendientes", "omitida"]) expect(U.ETIQUETAS_QUINCENA[r]).toBeTruthy();
+    for (const r of ["pendiente", "reabriendo", "reabierta", "cerrada", "ocupado", "cerrada_sin_tocar", "abierta_recalculo", "abierta_cierre", "abierta_pendientes", "omitida"]) expect(U.ETIQUETAS_QUINCENA[r]).toBeTruthy();
     expect(U.ETIQUETAS_QUINCENA.abierta_recalculo).toMatch(/ABIERTA/);
   });
   it("sumarExtrasLote une empleados con saldo negativo sin repetir", () => {
@@ -126,6 +127,15 @@ describe("pantallas", () => {
     expect(dialogo).toMatch(/lote_id: loteId\.current, confirmar: true/);
     expect(dialogo).toMatch(/alTerminar=/);
     expect(dialogo).not.toMatch(/\/anular/); // anular es una acción de operación (documentada), no un botón del importador
+  });
+  it("M-2: el diálogo ofrece 'Reintentar quincenas pendientes' en el resultado (con el lote) y como banner de la vista previa (todos los lotes), con tiempo máximo", () => {
+    expect(dialogo).toMatch(/Reintentar quincenas pendientes/);
+    expect(dialogo).toMatch(/function BannerPendientes/);
+    expect(dialogo).toMatch(/datos\.quincenas_pendientes > 0 && <BannerPendientes/);
+    expect(dialogo).toMatch(/reprocesarQuincenas\(null\)/); // sin lote: lo pendiente de todos
+    expect(dialogo).toMatch(/reprocesarQuincenas\(loteId\)/);
+    expect(dialogo).toMatch(/TIEMPO_MAXIMO_QUINCENAS_MS = 120000/);
+    expect(dialogo).toMatch(/conTiempo\(reprocesarQuincenas\(loteId\.current\)/);
   });
   it("ImportadorArchivo: alTerminar corre tras los lotes, un fallo no oculta el resultado y 'extra' se pinta con vistaExtra", () => {
     const f = leerPortal("components/ImportadorArchivo.jsx");

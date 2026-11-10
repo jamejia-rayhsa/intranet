@@ -11,12 +11,13 @@ export const COLUMNAS_HISTORICO = [
   { clave: 'curp', etiqueta: 'CURP', requerido: false },
   { clave: 'fecha_inicial', etiqueta: 'Fecha inicial', requerido: true, tipo: 'fecha', alias: ['inicio', 'desde'] },
   { clave: 'fecha_final', etiqueta: 'Fecha final', requerido: true, tipo: 'fecha', alias: ['fin', 'hasta'] },
+  { clave: 'dias', etiqueta: 'Días', requerido: false, alias: ['dias habiles', 'días hábiles', 'dias disfrutados'] },
   { clave: 'observaciones', etiqueta: 'Observaciones', requerido: false, alias: ['comentarios', 'notas'] },
 ];
 
 export const FILAS_EJEMPLO_HISTORICO = [
-  { numero_nomina: '90001', curp: '', fecha_inicial: '2025-03-10', fecha_final: '2025-03-14', observaciones: 'EJEMPLO: borra esta fila' },
-  { numero_nomina: '', curp: 'XXXX000101HDFXXX00', fecha_inicial: '2025-12-29', fecha_final: '2026-01-02', observaciones: 'EJEMPLO: cruza el cambio de año' },
+  { numero_nomina: '90001', curp: '', fecha_inicial: '2025-03-10', fecha_final: '2025-03-14', dias: '5', observaciones: 'EJEMPLO: borra esta fila' },
+  { numero_nomina: '', curp: 'XXXX000101HDFXXX00', fecha_inicial: '2025-12-29', fecha_final: '2026-01-02', dias: '', observaciones: 'EJEMPLO: cruza el cambio de año' },
 ];
 
 export const ETIQUETAS_RESULTADO_HISTORICO = {
@@ -30,7 +31,8 @@ export const AVISO_IMPORTACION_HISTORICO =
   'Cada fila registra vacaciones YA APROBADAS (sin solicitud ni aviso al jefe). El servidor calcula los días hábiles (lunes a viernes, sin festivos oficiales ni descansos otorgados del Calendario) ' +
   'y descuenta el saldo del periodo = año natural; un rango que cruza el año se parte en dos registros. No cuenta contra el cupo del departamento. ' +
   'Si cambia días desde el 1 de septiembre de 2026, las quincenas ya cerradas de asistencia se reabren, se recalculan y se vuelven a cerrar. ' +
-  'Antes de cargar un año, el Calendario debe tener sus descansos otorgados.';
+  'Antes de cargar un año, el Calendario debe tener sus descansos otorgados. Solo se carga el histórico desde el 1 de enero de 2025. ' +
+  'La columna "Días" es opcional: si la llenas y no coincide con el cálculo del servidor, se avisa (siempre manda el servidor).';
 
 export const ETIQUETAS_ESTADO_HISTORICO = { crear: 'Se cargará', omitir: 'Ya cargada', error: 'Error' };
 export const TIPO_CHIP_ESTADO_HISTORICO = { crear: 'ok', omitir: 'warn', error: 'err' };
@@ -100,8 +102,11 @@ export function huellasDeVerificacion(datos) {
 }
 
 export const ETIQUETAS_QUINCENA = {
+  pendiente: 'Pendiente de reprocesar',
+  reabriendo: 'Quedó a medias (se estaba reabriendo)',
+  reabierta: 'ABIERTA: falta volver a cerrarla',
   cerrada: 'Recalculada y cerrada de nuevo',
-  ocupado: 'Sin tocar (sigue cerrada): el motor estaba ocupado; vuelve a reprocesarla o ábrela a mano',
+  ocupado: 'Sin tocar (sigue cerrada): el motor estaba ocupado; usa "Reintentar quincenas pendientes"',
   cerrada_sin_tocar: 'Sin tocar (sigue cerrada): falló la reapertura',
   abierta_recalculo: 'QUEDA ABIERTA: falló el recálculo; revísala en Periodos y ciérrala',
   abierta_cierre: 'QUEDA ABIERTA: no se pudo volver a cerrar; ciérrala en Periodos',
@@ -109,14 +114,20 @@ export const ETIQUETAS_QUINCENA = {
   omitida: 'Omitida: ya no estaba cerrada',
 };
 
-// Resumen del paso de quincenas: { total, cerradas, abiertas, sinTocar } (las abiertas y sin tocar piden acción de RH)
+// Resumen del paso de quincenas: { total, cerradas, abiertas, sinTocar, pendientes }. `pendientes` = lo que se puede REINTENTAR
+// (todo menos cerrada y omitida): el botón de reintento aparece cuando es > 0.
 export function resumirQuincenas(quincenas) {
-  const r = { total: 0, cerradas: 0, abiertas: 0, sinTocar: 0 };
+  const r = { total: 0, cerradas: 0, abiertas: 0, sinTocar: 0, pendientes: 0 };
   (Array.isArray(quincenas) ? quincenas : []).forEach((q) => {
     r.total++;
-    if (q.resultado === 'cerrada') r.cerradas++;
-    else if (typeof q.resultado === 'string' && q.resultado.indexOf('abierta_') === 0) r.abiertas++;
-    else r.sinTocar++;
+    const e = q.resultado;
+    if (e === 'cerrada') r.cerradas++;
+    else if (e === 'omitida') r.sinTocar++;
+    else {
+      r.pendientes++;
+      if (typeof e === 'string' && (e.indexOf('abierta_') === 0 || e === 'reabierta' || e === 'reabriendo')) r.abiertas++;
+      else r.sinTocar++;
+    }
   });
   return r;
 }

@@ -30,8 +30,9 @@ CREATE INDEX IF NOT EXISTS idx_sol_vac_lote_importacion
   ON solicitudes_vacaciones(lote_importacion) WHERE lote_importacion IS NOT NULL;
 
 -- b) Festivos oficiales de ley de México 2025 (1 ene, 1.er lunes de feb, 3.er lunes de mar, 1 may, 16 sep, 3.er lunes
---    de nov, 25 dic). Mismo criterio que la 009: solo se siembran si el año NO tiene ningún festivo 'oficial' (un festivo
---    editado o borrado por RH no reaparece al relanzar db-init) y ON CONFLICT DO NOTHING nunca pisa una fila existente.
+--    de nov, 25 dic). Mismo criterio que la 009: solo se siembran si el año NO tiene NINGÚN festivo 'oficial'. Mientras quede
+--    al menos uno, lo que RH editó o borró no reaparece al relanzar db-init, y ON CONFLICT DO NOTHING nunca pisa una fila
+--    existente. OJO: si RH borra o mueve de año TODOS los oficiales de 2025, el siguiente db-init los vuelve a sembrar.
 --    Los descansos otorgados por la empresa en 2025 (tipo 'otorgado') NO se siembran: los carga RH desde la pantalla de
 --    Calendario antes de importar el histórico.
 INSERT INTO calendario_laboral (fecha, tipo, nombre)
@@ -50,3 +51,33 @@ WHERE NOT EXISTS (
   WHERE tipo = 'oficial' AND fecha >= DATE '2025-01-01' AND fecha <= DATE '2025-12-31'
 )
 ON CONFLICT (fecha, tipo) DO NOTHING;
+
+-- c) Estado persistente del reproceso de quincenas cerradas por lote: permite REINTENTAR (desde /quincenas o /anular) lo que quedó
+--    pendiente, ocupado o fallido, aunque se cierre el diálogo o se corte la conexión. 'no_cerrar_previo' guarda el valor que tenía
+--    asistencia_periodos.no_cerrar_automatico antes de que la importación reabriera la quincena, para restaurarlo al volver a cerrarla.
+CREATE TABLE IF NOT EXISTS vacaciones_historico_quincenas (
+  lote_importacion UUID NOT NULL,
+  periodo_id INT NOT NULL REFERENCES asistencia_periodos(id) ON DELETE CASCADE,
+  estado VARCHAR(20) NOT NULL DEFAULT 'pendiente',
+  no_cerrar_previo BOOLEAN,
+  intentos INT NOT NULL DEFAULT 0,
+  detalle VARCHAR(100),
+  fecha_creacion TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  fecha_actualizacion TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (lote_importacion, periodo_id),
+  CONSTRAINT vac_hist_quincenas_estado_check CHECK (estado IN (
+    'pendiente', 'reabriendo', 'reabierta', 'cerrada', 'ocupado', 'cerrada_sin_tocar',
+    'abierta_recalculo', 'abierta_cierre', 'abierta_pendientes', 'omitida'))
+);
+CREATE INDEX IF NOT EXISTS idx_vac_hist_quincenas_periodo ON vacaciones_historico_quincenas(periodo_id);
+CREATE INDEX IF NOT EXISTS idx_vac_hist_quincenas_pendientes ON vacaciones_historico_quincenas(estado) WHERE estado NOT IN ('cerrada', 'omitida');
+
+-- RLS deny-all (decisión 2026-10-08), igual que 012/013/014
+ALTER TABLE vacaciones_historico_quincenas ENABLE ROW LEVEL SECURITY;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon')
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN
+    REVOKE ALL ON vacaciones_historico_quincenas FROM anon, authenticated;
+  END IF;
+END $$;

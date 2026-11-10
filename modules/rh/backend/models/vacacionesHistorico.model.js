@@ -6,6 +6,7 @@ const crypto = require("crypto");
 const { grupo } = require("../config/database");
 const { tomarCandadoVacacionesHistorico, tomarCupoImportacion } = require("../utils/candadosImportacion");
 const { describirErrorSql } = require("../utils/logSeguro");
+const { registrarQuincenas } = require("../services/asistencia/reprocesoQuincenas");
 const { hoyMexico } = require("../services/asistencia/tiempo");
 const {
   AUTORIZA_NOMBRE, sinCeros, planificar, resumirPlan, crearHuella, huellaValida, partirPorAnio,
@@ -13,6 +14,7 @@ const {
 
 const ESPACIO_BLOQUEO_EMPLEADO = 4217; // el mismo de solicitudVacaciones.model.js (crear/aprobar)
 const MOTIVO_ANULACION = "Importación histórica anulada";
+const MENSAJE_EMPLEADO_OCUPADO = "Hay una operación de vacaciones en curso de uno de los empleados del lote (alta o aprobación); el lote no se aplicó. Espera unos segundos y reintenta";
 
 class ErrorHistorico extends Error {
   constructor(estado, mensaje) {
@@ -199,6 +201,7 @@ function filaPublica(r, entrada) {
 const HistoricoModel = {
   ErrorHistorico,
   MOTIVO_ANULACION,
+  MENSAJE_EMPLEADO_OCUPADO,
 
   /** Vista previa: no escribe nada. Devuelve { lote_id, resumen, filas, quincenas }. Una huella por fila bien formada. */
   async vistaPrevia(filas, usuarioId, { ahora } = {}) {
@@ -215,8 +218,10 @@ const HistoricoModel = {
         const quincenas = await quincenasAfectadas(cliente, segmentosDelPlan(plan), desde);
         const loteId = crypto.randomUUID();
         const ahoraMs = Date.now();
+        const pend = await cliente.query("SELECT COUNT(*)::int AS n FROM vacaciones_historico_quincenas WHERE estado <> ALL($1::text[])", [["cerrada", "omitida"]]);
         return {
           lote_id: loteId,
+          quincenas_pendientes: pend.rows[0].n,
           analisis_desde: desde,
           resumen: { ...resumirPlan(plan), quincenas_a_reabrir: quincenas.length },
           filas: plan.map((r, i) => filaPublica(r, { fila: filas[i].fila, usuarioId, loteId, ahoraMs })),
@@ -235,7 +240,7 @@ const HistoricoModel = {
    * Todo lo que decide se lee DESPUÉS de los candados. Un SAVEPOINT por fila: una fila que falla no tira al resto.
    * `liberarCupo`: ya reservado por el controlador (409 inmediato sin pedir conexión). Devuelve { plan, creadas: [{ id, empleado_id }] }.
    */
-  async aplicar(filas, usuarioId, loteId, { ahora } = {}) {
+  async aplicar(filas, usuarioId, loteId, { ahora, auditar } = {}) {
     const liberarCupo = tomarCupoImportacion();
     let cliente;
     try {
@@ -253,7 +258,13 @@ const HistoricoModel = {
       const mapas = await cargarEmpleados(cliente, filas);
       // Candado por empleado (el de crear/aprobar), en orden ascendente: dos lotes con los mismos empleados no se interbloquean
       for (const id of [...mapas.porId.keys()].sort((a, b) => a - b)) {
-        await cliente.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [ESPACIO_BLOQUEO_EMPLEADO, id]);
+        try {
+          await cliente.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [ESPACIO_BLOQUEO_EMPLEADO, id]);
+        } catch (e) {
+          // lock_timeout esperando a UN empleado: otra operación de vacaciones suya (alta, aprobación) está en curso, no otra importación
+          if (e && e.code === "55P03") throw new ErrorHistorico(409, MENSAJE_EMPLEADO_OCUPADO);
+          throw e;
+        }
       }
       // Con los candados tomados se vuelve a leer TODO (una alta manual concurrente ya está confirmada)
       const mapasBloqueados = await cargarEmpleados(cliente, filas);
@@ -301,9 +312,83 @@ const HistoricoModel = {
           r.motivo = "No se pudo guardar la fila";
         }
       }
+      // Quincenas cerradas que tocan lo recién cargado: se registran DENTRO de la transacción (si se confirma el lote, queda el pendiente)
+      const desde = await analisisDesde(cliente);
+      await registrarQuincenas(cliente, loteId, await quincenasAfectadas(cliente, segmentosDelPlan(plan), desde));
+      // Auditoría en la MISMA transacción: si falla, el lote entero se deshace (no hay altas aprobadas sin traza)
+      if (auditar) await auditar(cliente, { plan, creadas });
       await cliente.query("COMMIT");
       transaccion = false;
       return { plan, creadas };
+    } catch (error) {
+      if (transaccion) await cliente.query("ROLLBACK").catch((e) => { errorLiberar = e; });
+      throw error;
+    } finally {
+      cliente.release(errorLiberar);
+      liberarCupo();
+    }
+  },
+
+  /**
+   * Paso final del lote (M-3): recalcula dias_disfrutados / dias_pendientes_inicial / dias_pendientes_final de las filas del lote en
+   * orden cronológico (fecha_inicial) por empleado y periodo, sobre el ARCHIVO COMPLETO (todos los lotes de 100) y partiendo de lo
+   * aprobado fuera del lote. Es lo mismo que calcula la vista previa. Idempotente; mismos candados que la aplicación.
+   */
+  async recalcularSnapshots(loteId) {
+    const liberarCupo = tomarCupoImportacion();
+    let cliente;
+    try {
+      cliente = await grupo.connect();
+    } catch (e) {
+      liberarCupo();
+      throw e;
+    }
+    let transaccion = false;
+    let errorLiberar;
+    try {
+      await cliente.query("BEGIN");
+      transaccion = true;
+      await tomarCandadoVacacionesHistorico(cliente);
+      const emps = await cliente.query(
+        "SELECT DISTINCT empleado_id FROM solicitudes_vacaciones WHERE lote_importacion = $1 AND origen = 'historico' AND estatus = 'aprobado' ORDER BY empleado_id",
+        [loteId],
+      );
+      for (const { empleado_id: id } of emps.rows) {
+        try {
+          await cliente.query("SELECT pg_advisory_xact_lock($1::int, $2::int)", [ESPACIO_BLOQUEO_EMPLEADO, id]);
+        } catch (e) {
+          if (e && e.code === "55P03") throw new ErrorHistorico(409, MENSAJE_EMPLEADO_OCUPADO);
+          throw e;
+        }
+      }
+      const r = await cliente.query(
+        `WITH l AS (
+           SELECT id, empleado_id, periodo, dias_periodo, dias_a_disfrutar, fecha_inicial
+           FROM solicitudes_vacaciones WHERE lote_importacion = $1 AND origen = 'historico' AND estatus = 'aprobado'
+         ), base AS (
+           SELECT s.empleado_id, s.periodo, SUM(s.dias_a_disfrutar)::int AS dias
+           FROM solicitudes_vacaciones s
+           JOIN (SELECT DISTINCT empleado_id, periodo FROM l) k ON k.empleado_id = s.empleado_id AND k.periodo = s.periodo
+           WHERE s.estatus = 'aprobado' AND s.lote_importacion IS DISTINCT FROM $1::uuid
+           GROUP BY s.empleado_id, s.periodo
+         ), calc AS (
+           SELECT l.id, l.dias_periodo, l.dias_a_disfrutar,
+                  COALESCE(b.dias, 0) + COALESCE(SUM(l.dias_a_disfrutar) OVER (
+                    PARTITION BY l.empleado_id, l.periodo ORDER BY l.fecha_inicial, l.id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0)::int AS disfrutados
+           FROM l LEFT JOIN base b ON b.empleado_id = l.empleado_id AND b.periodo = l.periodo
+         )
+         UPDATE solicitudes_vacaciones s
+         SET dias_disfrutados = c.disfrutados,
+             dias_pendientes_inicial = c.dias_periodo - c.disfrutados,
+             dias_pendientes_final = c.dias_periodo - c.disfrutados - c.dias_a_disfrutar
+         FROM calc c
+         WHERE s.id = c.id AND (s.dias_disfrutados, s.dias_pendientes_inicial, s.dias_pendientes_final)
+           IS DISTINCT FROM (c.disfrutados, c.dias_periodo - c.disfrutados, c.dias_periodo - c.disfrutados - c.dias_a_disfrutar)`,
+        [loteId],
+      );
+      await cliente.query("COMMIT");
+      transaccion = false;
+      return r.rowCount;
     } catch (error) {
       if (transaccion) await cliente.query("ROLLBACK").catch((e) => { errorLiberar = e; });
       throw error;
@@ -332,7 +417,7 @@ const HistoricoModel = {
    * Anula un lote: las filas origen='historico' aprobadas de ese lote pasan a 'rechazado' (conservan su rastro; dejan de
    * restar saldo y de contar para el motor, y su rango puede volver a cargarse). Nunca toca solicitudes reales.
    */
-  async anularLote(loteId) {
+  async anularLote(loteId, { auditar } = {}) {
     const liberarCupo = tomarCupoImportacion();
     let cliente;
     try {
@@ -361,6 +446,10 @@ const HistoricoModel = {
          RETURNING id, empleado_id, to_char(fecha_inicial, 'YYYY-MM-DD') AS inicio, to_char(fecha_final, 'YYYY-MM-DD') AS fin, dias_a_disfrutar`,
         [loteId, MOTIVO_ANULACION],
       );
+      // Las quincenas cerradas que esas filas tocaban quedan pendientes de reprocesar (reintentable aunque no haya filas)
+      const desde = await analisisDesde(cliente);
+      await registrarQuincenas(cliente, loteId, await quincenasAfectadas(cliente, r.rows.map((x) => ({ empleado_id: x.empleado_id, inicio: x.inicio, fin: x.fin })), desde));
+      if (auditar) await auditar(cliente, r.rows);
       await cliente.query("COMMIT");
       transaccion = false;
       return r.rows;

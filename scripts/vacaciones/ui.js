@@ -97,37 +97,39 @@ async function axe(page, sel) {
     ok("columnas: nómina, CURP, fecha inicial*, fecha final*, observaciones", /Fecha inicial \*/.test(t0) && /Fecha final \*/.test(t0) && /Número de nómina/.test(t0) && /Observaciones/.test(t0));
     const [descarga] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: /Descargar plantilla de ejemplo/ }).click()]);
     const plantilla = fs.readFileSync(await descarga.path(), "utf8");
-    ok("plantilla CSV con datos ficticios marcados EJEMPLO", /"Número de nómina","CURP","Fecha inicial","Fecha final","Observaciones"/.test(plantilla) && /EJEMPLO/.test(plantilla) && /90001/.test(plantilla), plantilla);
+    ok("plantilla CSV con datos ficticios marcados EJEMPLO", /"Número de nómina","CURP","Fecha inicial","Fecha final","Días","Observaciones"/.test(plantilla) && /EJEMPLO/.test(plantilla) && /90001/.test(plantilla), plantilla);
     ok("nombre del archivo: plantilla_vacaciones_historico.csv", descarga.suggestedFilename() === "plantilla_vacaciones_historico.csv");
 
     console.log("\n== C. Topes (1 000 filas / 1 MB)");
-    const CAB = "Número de nómina,CURP,Fecha inicial,Fecha final,Observaciones";
-    await dlg.locator('input[type="file"]').setInputFiles(csv("1001.csv", [CAB, ...Array.from({ length: 1001 }, (_, i) => `N${i},,2025-03-10,2025-03-11,`)]));
+    const CAB = "Número de nómina,CURP,Fecha inicial,Fecha final,Días,Observaciones";
+    await dlg.locator('input[type="file"]').setInputFiles(csv("1001.csv", [CAB, ...Array.from({ length: 1001 }, (_, i) => `N${i},,2025-03-10,2025-03-11,,`)]));
     await dlg.getByText(/1001 filas; el máximo es 1000/).waitFor();
     ok("1001 filas: mensaje claro y no pasa a la vista previa", (await dlg.getByRole("button", { name: /Verificar filas/ }).count()) === 0);
-    fs.writeFileSync(path.join(SC, "pesado.csv"), `${CAB}\r\nN1,,2025-03-10,2025-03-11,${"x".repeat(1.2 * 1024 * 1024)}\r\n`);
+    fs.writeFileSync(path.join(SC, "pesado.csv"), `${CAB}\r\nN1,,2025-03-10,2025-03-11,,${"x".repeat(1.2 * 1024 * 1024)}\r\n`);
     await dlg.locator('input[type="file"]').setInputFiles(path.join(SC, "pesado.csv"));
     await dlg.getByText(/pesa más de 1 MB/).waitFor();
     ok("más de 1 MB: mensaje claro", true);
 
     console.log("\n== D. Vista previa obligatoria, fechas de Excel y aplicar");
     const archivo = csv("mix.csv", [CAB,
-      "91001,,2025-02-03,2025-02-07,Prueba uno",
-      "91002,,29/12/2025,02/01/2026,cruce de año (DD/MM)",
-      "91003,,2025-04-01,2025-04-30,saldo negativo",
-      "91001,,2025-02-05,2025-02-06,traslape con la fila 2",
-      ",,2025-02-05,2025-02-06,sin identificador",
-      "91004,,45995,45996,serial de Excel",
+      "91001,,2025-02-03,2025-02-07,,Prueba uno",
+      "91002,,29/12/2025,02/01/2026,,cruce de año (DD/MM)",
+      "91003,,2025-04-01,2025-04-30,,saldo negativo",
+      "91001,,2025-02-05,2025-02-06,,traslape con la fila 2",
+      ",,2025-02-05,2025-02-06,,sin identificador",
+      "91004,,45995,45996,,serial de Excel",
+      "91004,,2025-12-10,2025-12-11,5,Días distinto del cálculo",
     ]);
     await dlg.locator('input[type="file"]').setInputFiles(archivo);
-    await dlg.getByText("6 filas detectadas").waitFor();
+    await dlg.getByText("7 filas detectadas").waitFor();
     ok("sin vista previa del servidor no hay botón de cargar", (await dlg.getByRole("button", { name: /^Cargar / }).count()) === 0 && (await dlg.getByRole("button", { name: /Verificar filas/ }).count()) === 1);
     const antes = Number((await q("SELECT COUNT(*) FROM solicitudes_vacaciones")).rows[0].count);
     await dlg.getByRole("button", { name: /Verificar filas/ }).click();
     await dlg.getByText(/Vista previa del servidor: todavía no se cargó nada/).waitFor();
     const tv = await dlg.innerText();
-    ok("resumen: 4 por cargar, 2 con error", /4 por cargar/.test(tv) && /2 con error/.test(tv), tv.slice(0, 500));
+    ok("resumen: 5 por cargar, 2 con error", /5 por cargar/.test(tv) && /2 con error/.test(tv), tv.slice(0, 500));
     ok("tramos por año con saldo y aviso de cruce de año y saldo negativo", /2025: 3 días/.test(tv) && /2026: 1 día/.test(tv) && /cruza el cambio de año/.test(tv) && /saldo negativo en 2025/.test(tv), tv);
+    ok("Días del archivo distinto del cálculo: advertencia con ambos valores", /el archivo dice 5 días y el servidor calculó 2/.test(tv), tv.slice(-600));
     ok("traslape dentro del archivo y falta de identificador legibles", /Se traslapa con la fila 2 del archivo/.test(tv) && /identificador/.test(tv));
     ok("el serial de Excel 45995 llega como 04/12/2025", /04\/12\/2025/.test(tv), tv.slice(0, 1500));
     ok("verificar NO escribió nada", Number((await q("SELECT COUNT(*) FROM solicitudes_vacaciones")).rows[0].count) === antes);
@@ -140,7 +142,7 @@ async function axe(page, sel) {
     await dlg.getByRole("heading", { name: "Resultado de la importación" }).waitFor();
     const tr = await dlg.innerText();
     ok("resultado: registros cargados, errores con fila y bloque de quincenas", /Registros cargados/.test(tr) && /2\s*Errores/.test(tr) && /Ninguna quincena cerrada/.test(tr), tr.slice(0, 600));
-    ok("BD: 5 registros históricos aprobados (4 filas, una cruza el año)", Number((await q("SELECT COUNT(*) FROM solicitudes_vacaciones WHERE origen='historico' AND estatus='aprobado'")).rows[0].count) === antes + 5);
+    ok("BD: 6 registros históricos aprobados (5 filas, una cruza el año)", Number((await q("SELECT COUNT(*) FROM solicitudes_vacaciones WHERE origen='historico' AND estatus='aprobado'")).rows[0].count) === antes + 6);
     v = await axe(page, '[role="dialog"]');
     ok("axe en el resultado: 0 violaciones", v.length === 0, JSON.stringify(v));
     await page.screenshot({ path: path.join(SC, "cap-hv-resultado.png") });
@@ -156,12 +158,31 @@ async function axe(page, sel) {
     console.log("\n== E. Repetir el archivo: ya cargadas, nada que cargar");
     await page.getByRole("button", { name: /Importar histórico/ }).click();
     await dlg.locator('input[type="file"]').setInputFiles(archivo);
-    await dlg.getByText("6 filas detectadas").waitFor();
+    await dlg.getByText("7 filas detectadas").waitFor();
     await dlg.getByRole("button", { name: /Verificar filas/ }).click();
     await dlg.getByText(/Vista previa del servidor/).waitFor();
     const te = await dlg.innerText();
-    ok("las 4 filas buenas salen 'ya cargadas' y no se ofrece cargar", /4 ya cargadas/.test(te) && (await dlg.getByRole("button", { name: "No hay vacaciones por cargar" }).isDisabled()), te.slice(0, 300));
+    ok("las 5 filas buenas salen 'ya cargadas' y no se ofrece cargar", /5 ya cargadas/.test(te) && (await dlg.getByRole("button", { name: "No hay vacaciones por cargar" }).isDisabled()), te.slice(0, 300));
+    console.log("\n== E2. Quincena pendiente de una importación anterior: banner y reintento (motor real)");
+    await q("INSERT INTO asistencia_periodos (fecha_inicio, fecha_fin, estado, cerrado_en, tipo_cierre) VALUES ('2026-10-01','2026-10-15','cerrado',NOW(),'manual') ON CONFLICT DO NOTHING");
+    const pid = (await q("SELECT id FROM asistencia_periodos WHERE fecha_inicio='2026-10-01'")).rows[0].id;
+    await q("INSERT INTO vacaciones_historico_quincenas (lote_importacion, periodo_id, estado) VALUES ($1,$2,'ocupado')", [crypto.randomUUID(), pid]);
+    await dlg.focus();
+    await page.keyboard.press("Escape");
+    await page.waitForSelector('[role="dialog"]', { state: "detached" });
+    await page.getByRole("button", { name: /Importar histórico/ }).click();
+    await dlg.locator('input[type="file"]').setInputFiles(archivo);
+    await dlg.getByText("7 filas detectadas").waitFor();
+    await dlg.getByRole("button", { name: /Verificar filas/ }).click();
+    await dlg.getByText(/Vista previa del servidor/).waitFor();
+    ok("la vista previa muestra el banner de quincenas pendientes con el botón de reintento", /1 quincena de asistencia que una importación anterior dejó/.test(await dlg.innerText()) && (await dlg.getByRole("button", { name: "Reintentar quincenas pendientes" }).count()) === 1);
+    await dlg.getByRole("button", { name: "Reintentar quincenas pendientes" }).click();
+    await dlg.getByText(/1 cerradas de nuevo, 0 siguen pendientes/).waitFor();
+    ok("el reintento reabre, recalcula y cierra de nuevo con el motor real", (await q("SELECT estado, veces_reabierto FROM asistencia_periodos WHERE id=$1", [pid])).rows[0].estado === "cerrado" && (await q("SELECT estado FROM vacaciones_historico_quincenas WHERE periodo_id=$1", [pid])).rows[0].estado === "cerrada");
+    await page.screenshot({ path: path.join(SC, "cap-hv-reintento.png") });
+
     console.log("\n== F. Teclado y móvil");
+    await dlg.focus();
     await page.keyboard.press("Escape");
     await page.waitForSelector('[role="dialog"]', { state: "detached" });
     ok("Escape cierra el diálogo", true);

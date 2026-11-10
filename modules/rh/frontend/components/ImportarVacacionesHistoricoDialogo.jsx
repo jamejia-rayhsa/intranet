@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 import ImportadorArchivo from '../../../portal/frontend/components/ImportadorArchivo';
 import { solicitar } from '../../../portal/frontend/utils/api';
 import {
@@ -21,7 +21,44 @@ const th = {
 const td = { padding: '0.5rem 0.75rem', borderBottom: '1px solid var(--color-borde)', fontSize: '0.85rem', overflowWrap: 'anywhere' };
 const nota = { padding: '0.6rem 0.9rem', background: 'var(--color-advertencia-suave)', borderLeft: '4px solid var(--color-advertencia)', color: 'var(--color-texto)', fontSize: '0.85rem', margin: '0 0 0.75rem', overflowWrap: 'anywhere' };
 
+// Reproceso (o reintento) de quincenas: con lote_id = ese lote; sin él, lo pendiente de TODOS los lotes
+async function reprocesarQuincenas(loteId) {
+  const resp = await solicitar('/vacaciones/historico/quincenas', { method: 'POST', body: JSON.stringify(loteId ? { lote_id: loteId } : {}) });
+  if (!resp || !resp.exito) throw new Error((resp && resp.mensaje) || 'Error al reprocesar las quincenas');
+  return resp.datos.quincenas;
+}
+// El paso final no puede colgar el diálogo: pasado este tiempo se avisa y queda el botón de reintento (el servidor sigue y es idempotente)
+const TIEMPO_MAXIMO_QUINCENAS_MS = 120000;
+const conTiempo = (promesa, ms) => new Promise((resolver, rechazar) => {
+  const t = setTimeout(() => rechazar(new Error('El reproceso de quincenas tarda más de lo esperado; puede seguir en el servidor. Usa "Reintentar quincenas pendientes" en unos minutos')), ms);
+  promesa.then((v) => { clearTimeout(t); resolver(v); }, (e) => { clearTimeout(t); rechazar(e); });
+});
+
 const fmt = (t) => `${t.slice(8, 10)}/${t.slice(5, 7)}/${t.slice(0, 4)}`;
+
+// Quincenas que una importación anterior dejó pendientes, ocupadas o abiertas: reintento sin importar nada
+function BannerPendientes({ cuantas }) {
+  const [estado, setEstado] = useState({ trabajando: false, quincenas: null, error: '' });
+  async function reintentar() {
+    setEstado({ trabajando: true, quincenas: null, error: '' });
+    try {
+      setEstado({ trabajando: false, quincenas: await conTiempo(reprocesarQuincenas(null), TIEMPO_MAXIMO_QUINCENAS_MS), error: '' });
+    } catch (e) {
+      setEstado({ trabajando: false, quincenas: null, error: e.message });
+    }
+  }
+  const r = estado.quincenas ? resumirQuincenas(estado.quincenas) : null;
+  return (
+    <div role="note" style={nota}>
+      Hay {cuantas} {cuantas === 1 ? 'quincena' : 'quincenas'} de asistencia que una importación anterior dejó pendientes, ocupadas o ABIERTAS.{' '}
+      <button type="button" onClick={reintentar} disabled={estado.trabajando} style={{ cursor: 'pointer' }}>
+        {estado.trabajando ? 'Reprocesando…' : 'Reintentar quincenas pendientes'}
+      </button>
+      {r && <div role="status">Resultado: {r.cerradas} cerradas de nuevo, {r.pendientes} siguen pendientes o abiertas.</div>}
+      {estado.error && <div role="alert">{estado.error}</div>}
+    </div>
+  );
+}
 
 // Vista previa del servidor: una fila por fila del archivo (nada se ha cargado todavía).
 function VistaVerificacion({ datos }) {
@@ -37,6 +74,7 @@ function VistaVerificacion({ datos }) {
         {r.futuras > 0 && <span style={chip('warn')}>{r.futuras} futuras</span>}
         {r.saldoNegativo > 0 && <span style={chip('warn')}>{datos.resumen ? datos.resumen.empleados_saldo_negativo : r.saldoNegativo} empleados con saldo negativo</span>}
       </div>
+      {datos && datos.quincenas_pendientes > 0 && <BannerPendientes cuantas={datos.quincenas_pendientes} />}
       {quincenas.length > 0 && (
         <p role="note" style={nota}>
           Se reabrirán, recalcularán y volverán a cerrar {quincenas.length} {quincenas.length === 1 ? 'quincena cerrada' : 'quincenas cerradas'} de asistencia:{' '}
@@ -74,25 +112,42 @@ function VistaVerificacion({ datos }) {
   );
 }
 
-function VistaExtra({ extra }) {
-  if (extra.error) {
-    return <p role="alert" style={{ ...nota, background: 'var(--color-error-suave)', borderLeftColor: 'var(--color-error)' }}>No se pudieron reprocesar las quincenas cerradas: {extra.error}. Lo cargado quedó guardado; reabre y vuelve a cerrar las quincenas afectadas en Periodos de asistencia.</p>;
+function VistaExtra({ extra, loteId }) {
+  const [quincenas, setQuincenas] = useState(extra.quincenas || []);
+  const [error, setError] = useState(extra.error || '');
+  const [trabajando, setTrabajando] = useState(false);
+  async function reintentar() {
+    setTrabajando(true);
+    setError('');
+    try {
+      setQuincenas(await conTiempo(reprocesarQuincenas(loteId), TIEMPO_MAXIMO_QUINCENAS_MS));
+    } catch (e) {
+      setError(e.message);
+    } finally {
+      setTrabajando(false);
+    }
   }
-  const quincenas = extra.quincenas || [];
   const r = resumirQuincenas(quincenas);
+  const boton = (r.pendientes > 0 || error) && (
+    <button type="button" onClick={reintentar} disabled={trabajando} style={{ cursor: 'pointer', margin: '0.5rem 0' }}>
+      {trabajando ? 'Reprocesando…' : 'Reintentar quincenas pendientes'}
+    </button>
+  );
   return (
     <div style={{ marginBottom: '1rem', fontSize: '0.875rem', color: 'var(--color-texto)', overflowWrap: 'anywhere' }}>
+      {error && <p role="alert" style={{ ...nota, background: 'var(--color-error-suave)', borderLeftColor: 'var(--color-error)' }}>No se pudieron reprocesar las quincenas cerradas: {error}. Lo cargado quedó guardado y el reproceso se puede reintentar.</p>}
       {extra.dias > 0 && <p style={{ margin: '0 0 0.5rem' }}><strong>{extra.dias}</strong> días hábiles cargados{extra.futuras > 0 ? `, ${extra.futuras} filas con fechas futuras` : ''}{extra.negativos > 0 ? `, ${extra.negativos} empleados con saldo negativo` : ''}.</p>}
       {quincenas.length === 0 ? <p style={{ margin: 0 }}>Ninguna quincena cerrada de asistencia necesitó recalcularse.</p> : (
         <>
-          <p role={r.abiertas || r.sinTocar ? 'alert' : undefined} style={{ margin: '0 0 0.25rem', fontWeight: 600 }}>
-            Quincenas de asistencia: {r.cerradas} recalculadas y cerradas de nuevo{r.abiertas ? `, ${r.abiertas} quedaron ABIERTAS` : ''}{r.sinTocar ? `, ${r.sinTocar} sin tocar` : ''}.
+          <p role={r.pendientes ? 'alert' : undefined} style={{ margin: '0 0 0.25rem', fontWeight: 600 }}>
+            Quincenas de asistencia: {r.cerradas} recalculadas y cerradas de nuevo{r.abiertas ? `, ${r.abiertas} ABIERTAS` : ''}{r.pendientes - r.abiertas > 0 ? `, ${r.pendientes - r.abiertas} sin tocar` : ''}.
           </p>
           <ul style={{ margin: 0, paddingLeft: '1.25rem' }}>
-            {quincenas.map((q) => <li key={q.id}>{fmt(q.fecha_inicio)} – {fmt(q.fecha_fin)}: {ETIQUETAS_QUINCENA[q.resultado] || q.resultado}</li>)}
+            {quincenas.map((q) => <li key={`${q.id}-${q.lote_id || ''}`}>{fmt(q.fecha_inicio)} – {fmt(q.fecha_fin)}: {ETIQUETAS_QUINCENA[q.resultado] || q.resultado}{q.detalle ? ` (${q.detalle})` : ''}</li>)}
           </ul>
         </>
       )}
+      {boton}
     </div>
   );
 }
@@ -140,12 +195,11 @@ export default function ImportarVacacionesHistoricoDialogo({ onCerrar, onImporta
       }}
       textoAlTerminar="Recalculando quincenas cerradas de asistencia…"
       alTerminar={async () => {
-        const resp = await solicitar('/vacaciones/historico/quincenas', { method: 'POST', body: JSON.stringify({ lote_id: loteId.current }) });
-        if (!resp || !resp.exito) throw new Error((resp && resp.mensaje) || 'Error al reprocesar las quincenas');
+        const quincenas = await conTiempo(reprocesarQuincenas(loteId.current), TIEMPO_MAXIMO_QUINCENAS_MS);
         const e = extras.current || { dias: 0, futuras: 0, empleados_saldo_negativo: [] };
-        return { quincenas: resp.datos.quincenas, dias: e.dias, futuras: e.futuras, negativos: e.empleados_saldo_negativo.length };
+        return { quincenas, dias: e.dias, futuras: e.futuras, negativos: e.empleados_saldo_negativo.length };
       }}
-      vistaExtra={(extra) => <VistaExtra extra={extra} />}
+      vistaExtra={(extra) => <VistaExtra extra={extra} loteId={loteId.current} />}
       onExito={() => { if (onImportado) onImportado(); }}
       onCancelar={onCerrar}
     />

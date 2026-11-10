@@ -33,10 +33,16 @@ jest.mock("../../../portal/backend/config/database", () => ({
 }));
 jest.mock("../models/vacacionesHistorico.model", () => {
   class ErrorHistorico extends Error { constructor(estado, m) { super(m); this.estado = estado; } }
-  return { ErrorHistorico, vistaPrevia: jest.fn(), aplicar: jest.fn(), segmentosDeLote: jest.fn(), quincenasDeSegmentos: jest.fn(), anularLote: jest.fn() };
+  return { ErrorHistorico, vistaPrevia: jest.fn(), aplicar: jest.fn(), recalcularSnapshots: jest.fn(), anularLote: jest.fn() };
 });
-jest.mock("../services/asistencia/reprocesoQuincenas", () => ({ reprocesarQuincenas: jest.fn() }));
-jest.mock("../utils/auditoriaImportacion", () => ({ auditarImportacion: jest.fn(async () => {}) }));
+jest.mock("../services/asistencia/reprocesoQuincenas", () => {
+  class ErrorReprocesoEnCurso extends Error { constructor() { super("Ya hay un reproceso de quincenas en curso"); this.estado = 409; } }
+  return {
+    reprocesarPendientes: jest.fn(), ErrorReprocesoEnCurso,
+    quedanPendientes: (r) => r.some((q) => !["cerrada", "omitida"].includes(q.resultado)),
+  };
+});
+jest.mock("../utils/auditoriaImportacion", () => ({ auditarImportacion: jest.fn(async () => {}), auditarImportacionTx: jest.fn(async () => {}) }));
 jest.mock("../controllers/vacaciones.controller", () => {
   const f = (_req, res) => res.json({ exito: true });
   return { obtenerSaldo: f, disponibilidad: f, ocupacion: f, listar: f, obtener: f, crear: f, responder: f, MSG_PROPIA: "x", MSG_SIN_AUTORIDAD: "y" };
@@ -45,8 +51,8 @@ jest.mock("../models/solicitudVacaciones.model", () => ({ obtenerPorId: jest.fn(
 jest.mock("../models/empleado.model", () => ({}));
 
 const Modelo = require("../models/vacacionesHistorico.model");
-const { reprocesarQuincenas } = require("../services/asistencia/reprocesoQuincenas");
-const { auditarImportacion } = require("../utils/auditoriaImportacion");
+const { reprocesarPendientes: reprocesarQuincenas, ErrorReprocesoEnCurso } = require("../services/asistencia/reprocesoQuincenas");
+const { auditarImportacion, auditarImportacionTx } = require("../utils/auditoriaImportacion");
 const { crearHuella } = require("../utils/importarVacacionesHistorico");
 
 const app = express();
@@ -72,10 +78,9 @@ beforeEach(() => {
   jest.clearAllMocks();
   Modelo.vistaPrevia.mockResolvedValue({ lote_id: LOTE, resumen: {}, filas: [], quincenas: [] });
   Modelo.aplicar.mockResolvedValue({ plan: planCreado, creadas: [{ id: 41, empleado_id: 7 }] });
-  Modelo.segmentosDeLote.mockResolvedValue([{ empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14" }]);
-  Modelo.quincenasDeSegmentos.mockResolvedValue([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15" }]);
+  Modelo.recalcularSnapshots.mockResolvedValue(1);
   Modelo.anularLote.mockResolvedValue([{ id: 41, empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14", dias_a_disfrutar: 5 }]);
-  reprocesarQuincenas.mockResolvedValue([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15", resultado: "cerrada" }]);
+  reprocesarQuincenas.mockResolvedValue([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15", resultado: "cerrada", actuada: true }]);
 });
 
 describe("permisos (rh/Empleados:edición: rh_admin y super_admin)", () => {
@@ -151,15 +156,47 @@ describe("importar: la vista previa es obligatoria TAMBIÉN en el servidor", () 
     expect(r.status).toBe(200);
     expect(Modelo.aplicar).toHaveBeenCalledTimes(1);
   });
-  it("responde con la forma de ImportadorArchivo y audita solo conteos e ids", async () => {
+  // El modelo simulado ejecuta el `auditar` que le pasa el controlador (como hace la transacción real, antes del COMMIT)
+  const aplicarConAuditoria = () => Modelo.aplicar.mockImplementation(async (_f, _u, _l, opciones) => {
+    await opciones.auditar({ cliente: true }, { plan: planCreado, creadas: [{ id: 41, empleado_id: 7 }] });
+    return { plan: planCreado, creadas: [{ id: 41, empleado_id: 7 }] };
+  });
+  it("responde con la forma de ImportadorArchivo (con lote_id) y audita DENTRO de la transacción solo conteos e ids", async () => {
+    aplicarConAuditoria();
     const r = await post({ filas: [{ ...fila, _huella: huella() }], lote_id: LOTE, confirmar: true });
-    expect(r.body.datos).toMatchObject({ insertados: 1, duplicados: 0, filas_creadas: 1, dias: 5, futuras: 1, empleados_saldo_negativo: [7], errores: [] });
+    expect(r.body.datos).toMatchObject({ lote_id: LOTE, insertados: 1, duplicados: 0, filas_creadas: 1, dias: 5, futuras: 1, empleados_saldo_negativo: [7], errores: [] });
     expect(r.body.datos.advertencias[0]).toMatchObject({ fila: 2, campo: "fechas" });
-    const [, tabla, accion, conteos, registro] = auditarImportacion.mock.calls[0];
+    expect(auditarImportacion).not.toHaveBeenCalled(); // la variante que traga errores NO se usa para el lote
+    const [cliente, , tabla, accion, conteos, registro] = auditarImportacionTx.mock.calls[0];
+    expect(cliente).toEqual({ cliente: true });
     expect([tabla, accion, registro]).toEqual(["solicitudes_vacaciones", "IMPORTAR_VACACIONES", LOTE]);
     expect(accion.length).toBeLessThanOrEqual(20);
     expect(conteos).toMatchObject({ lote_id: LOTE, filas_recibidas: 1, filas_creadas: 1, registros_creados: 1, dias: 5, sin_cambios: 0, errores: 0, futuras: 1, empleados_saldo_negativo: 1, solicitud_ids: [41] });
     expect(JSON.stringify(conteos)).not.toMatch(/7001|Ana|Prueba|2025-03/);
+  });
+  it("si la auditoría falla, el lote no se aplica: 500 genérico (falla ruidosa)", async () => {
+    auditarImportacionTx.mockRejectedValueOnce(Object.assign(new Error("no se pudo insertar 7001"), { code: "23503" }));
+    aplicarConAuditoria();
+    const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const r = await post({ filas: [{ ...fila, _huella: huella() }], lote_id: LOTE, confirmar: true });
+    spy.mockRestore();
+    expect(r.status).toBe(500);
+    expect(JSON.stringify(r.body)).not.toMatch(/7001/);
+  });
+  it("la columna opcional Días se acepta (entero) y un valor no válido es error de fila (no escribe)", async () => {
+    const ok = { ...normal, dias: 5 };
+    const h = crearHuella(1, LOTE, ok);
+    expect((await post({ filas: [{ ...fila, dias: "5", _huella: h }], lote_id: LOTE, confirmar: true })).status).toBe(200);
+    const r = await post({ filas: [{ ...fila, dias: "abc", _huella: h }], lote_id: LOTE, confirmar: true });
+    expect(r.status).toBe(200); // fila mal formada: no necesita huella y no llega al modelo como fila
+    expect(Modelo.aplicar.mock.calls.at(-1)[0][0].fila).toBeUndefined();
+  });
+  it("409 con mensaje propio cuando el bloqueo es de un empleado (alta o aprobación en curso)", async () => {
+    Modelo.aplicar.mockRejectedValueOnce(new Modelo.ErrorHistorico(409, "Hay una operación de vacaciones en curso de uno de los empleados del lote"));
+    const r = await post({ filas: [{ ...fila, _huella: huella() }], lote_id: LOTE, confirmar: true });
+    expect(r.status).toBe(409);
+    expect(r.body.mensaje).toMatch(/uno de los empleados/);
+    expect(r.body.mensaje).not.toMatch(/otra importación/);
   });
   it("409 cuando otra importación está en curso (lock_timeout o tope de lotes) y 500 genérico en otro fallo", async () => {
     Modelo.aplicar.mockRejectedValueOnce(Object.assign(new Error("canceling statement due to lock timeout"), { code: "55P03" }));
@@ -175,47 +212,72 @@ describe("importar: la vista previa es obligatoria TAMBIÉN en el servidor", () 
   });
 });
 
-describe("quincenas", () => {
-  it("400 con lote_id no válido; reprocesa las quincenas del lote y audita reapertura, cierre y resumen sin datos personales", async () => {
-    expect((await con("rh_admin")(request(app).post(ENDPOINTS[2][0])).send({ lote_id: "x" })).status).toBe(400);
-    const r = await con("rh_admin")(request(app).post(ENDPOINTS[2][0])).send({ lote_id: LOTE });
+describe("quincenas (paso final y reintento)", () => {
+  const post = (c) => con("rh_admin")(request(app).post(ENDPOINTS[2][0])).send(c);
+  it("400 con lote_id no válido; recalcula los snapshots del lote, reprocesa y audita reapertura, cierre y resumen sin datos personales", async () => {
+    expect((await post({ lote_id: "x" })).status).toBe(400);
+    const r = await post({ lote_id: LOTE });
     expect(r.status).toBe(200);
-    expect(r.body.datos.quincenas).toEqual([{ id: 4, fecha_inicio: "2026-10-01", fecha_fin: "2026-10-15", resultado: "cerrada" }]);
-    expect(reprocesarQuincenas.mock.calls[0][0]).toMatchObject({ usuarioId: 1, quincenas: [{ id: 4 }] });
+    expect(Modelo.recalcularSnapshots).toHaveBeenCalledWith(LOTE);
+    expect(r.body.datos).toMatchObject({ pendientes: false, quincenas: [{ id: 4, resultado: "cerrada" }] });
+    expect(reprocesarQuincenas.mock.calls[0][0]).toMatchObject({ usuarioId: 1, loteId: LOTE });
     const acciones = auditarImportacion.mock.calls.map((c) => c[2]);
     expect(acciones).toEqual(["REABRIR_PERIODO", "CERRAR_PERIODO", "IMPORTAR_VAC_QUINC"]);
-    const resumen = auditarImportacion.mock.calls[2][3];
-    expect(resumen).toMatchObject({ lote_id: LOTE, quincenas: 1, cerradas_de_nuevo: 1, abiertas_por_fallo: 0, quincena_ids: [4] });
+    expect(auditarImportacion.mock.calls[2][3]).toMatchObject({ lote_id: LOTE, quincenas: 1, cerradas_de_nuevo: 1, abiertas_por_fallo: 0, quincena_ids: [4] });
     expect(JSON.stringify(auditarImportacion.mock.calls.map((c) => c.slice(1)))).not.toMatch(/7001|Ana/);
   });
-  it("una quincena que quedó ABIERTA se audita como reapertura sin cierre y se cuenta", async () => {
-    reprocesarQuincenas.mockResolvedValue([{ id: 4, resultado: "abierta_recalculo" }, { id: 5, resultado: "ocupado" }]);
-    await con("rh_admin")(request(app).post(ENDPOINTS[2][0])).send({ lote_id: LOTE });
-    const acciones = auditarImportacion.mock.calls.map((c) => c[2]);
-    expect(acciones).toEqual(["REABRIR_PERIODO", "IMPORTAR_VAC_QUINC"]);
-    expect(auditarImportacion.mock.calls[1][3]).toMatchObject({ abiertas_por_fallo: 1, sin_tocar: 1, cerradas_de_nuevo: 0 });
+  it("sin lote_id reintenta lo pendiente de TODOS los lotes (sin recalcular snapshots)", async () => {
+    const r = await post({});
+    expect(r.status).toBe(200);
+    expect(Modelo.recalcularSnapshots).not.toHaveBeenCalled();
+    expect(reprocesarQuincenas.mock.calls[0][0].loteId).toBeNull();
+  });
+  it("una quincena ABIERTA o sin tocar se reporta como pendiente (hay que reintentar) y solo se audita lo que se hizo ahora", async () => {
+    reprocesarQuincenas.mockResolvedValue([
+      { id: 4, resultado: "abierta_recalculo", actuada: true }, { id: 5, resultado: "ocupado", actuada: true }, { id: 6, resultado: "cerrada", actuada: false },
+    ]);
+    const r = await post({ lote_id: LOTE });
+    expect(r.body.datos.pendientes).toBe(true);
+    expect(auditarImportacion.mock.calls.map((c) => c[2])).toEqual(["REABRIR_PERIODO", "IMPORTAR_VAC_QUINC"]);
+    expect(auditarImportacion.mock.calls[1][3]).toMatchObject({ quincenas: 2, abiertas_por_fallo: 1, sin_tocar: 1, cerradas_de_nuevo: 0 });
+  });
+  it("un reproceso ya en curso = 409 con mensaje propio", async () => {
+    reprocesarQuincenas.mockRejectedValueOnce(new ErrorReprocesoEnCurso());
+    const r = await post({ lote_id: LOTE });
+    expect(r.status).toBe(409);
+    expect(r.body.mensaje).toMatch(/reproceso de quincenas en curso/);
   });
 });
 
 describe("anular", () => {
   const post = (c) => con("rh_admin")(request(app).post(ENDPOINTS[3][0])).send(c);
+  const anulada = [{ id: 41, empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14", dias_a_disfrutar: 5 }];
   it("exige confirmación y lote_id válido", async () => {
     expect((await post({ lote_id: LOTE })).status).toBe(400);
     expect((await post({ lote_id: "no", confirmar: true })).status).toBe(400);
     expect(Modelo.anularLote).not.toHaveBeenCalled();
   });
-  it("anula, audita solo conteos e ids y reprocesa las quincenas que tocaban", async () => {
+  it("anula con la auditoría DENTRO de la transacción (solo conteos e ids) y reprocesa las quincenas pendientes", async () => {
+    Modelo.anularLote.mockImplementation(async (_l, opciones) => { await opciones.auditar({ cliente: true }, anulada); return anulada; });
     const r = await post({ lote_id: LOTE, confirmar: true });
-    expect(r.body.datos).toMatchObject({ anuladas: 1 });
-    expect(auditarImportacion.mock.calls[0].slice(1, 3)).toEqual(["solicitudes_vacaciones", "ANULAR_VAC_HIST"]);
-    expect(auditarImportacion.mock.calls[0][3]).toEqual({ lote_id: LOTE, anuladas: 1, dias: 5, solicitud_ids: [41] });
-    expect(Modelo.quincenasDeSegmentos).toHaveBeenCalledWith([{ empleado_id: 7, inicio: "2025-03-10", fin: "2025-03-14" }]);
-    expect(reprocesarQuincenas).toHaveBeenCalled();
+    expect(r.body.datos).toMatchObject({ anuladas: 1, pendientes: false });
+    expect(auditarImportacionTx.mock.calls[0].slice(2, 5)).toEqual(["solicitudes_vacaciones", "ANULAR_VAC_HIST", { lote_id: LOTE, anuladas: 1, dias: 5, solicitud_ids: [41] }]);
+    expect(reprocesarQuincenas.mock.calls[0][0]).toMatchObject({ loteId: LOTE, usuarioId: 1 });
   });
-  it("un lote sin filas vigentes no reprocesa nada", async () => {
+  it("un lote sin filas vigentes (anuladas = 0) REINTENTA igual el reproceso pendiente", async () => {
     Modelo.anularLote.mockResolvedValue([]);
+    reprocesarQuincenas.mockResolvedValue([{ id: 4, resultado: "ocupado", actuada: true }]);
     const r = await post({ lote_id: LOTE, confirmar: true });
-    expect(r.body.datos).toEqual({ anuladas: 0, quincenas: [] });
-    expect(reprocesarQuincenas).not.toHaveBeenCalled();
+    expect(r.body.datos).toMatchObject({ anuladas: 0, pendientes: true });
+    expect(reprocesarQuincenas).toHaveBeenCalledTimes(1);
+  });
+  it("si el reproceso lanza DESPUÉS de anular, el reintento (mismo lote) sigue disponible: 500 genérico", async () => {
+    Modelo.anularLote.mockResolvedValue(anulada);
+    reprocesarQuincenas.mockRejectedValueOnce(new Error("boom 7001"));
+    const spy = jest.spyOn(console, "error").mockImplementation(() => {});
+    const r = await post({ lote_id: LOTE, confirmar: true });
+    spy.mockRestore();
+    expect(r.status).toBe(500);
+    expect(JSON.stringify(r.body)).not.toMatch(/boom|7001/);
   });
 });

@@ -43,6 +43,24 @@ describe("migración 015: origen y lote", () => {
   });
 });
 
+describe("migración 015: estado persistente de quincenas por lote (A-1)", () => {
+  it.each([["la migración", MIGRACION], ["init.sql", INIT]])("%s crea vacaciones_historico_quincenas idempotente, con estados acotados y RLS deny-all", (_n, sql) => {
+    const s = sinComentarios(sql);
+    expect(s).toMatch(/CREATE TABLE IF NOT EXISTS vacaciones_historico_quincenas/);
+    expect(s).toMatch(/PRIMARY KEY \(lote_importacion, periodo_id\)/);
+    expect(s).toMatch(/periodo_id INT NOT NULL REFERENCES asistencia_periodos\(id\) ON DELETE CASCADE/);
+    expect(s).toMatch(/no_cerrar_previo BOOLEAN/);
+    for (const e of ["pendiente", "reabriendo", "reabierta", "cerrada", "ocupado", "cerrada_sin_tocar", "abierta_recalculo", "abierta_cierre", "abierta_pendientes", "omitida"]) expect(s).toContain(`'${e}'`);
+    expect(s).toMatch(/ALTER TABLE vacaciones_historico_quincenas ENABLE ROW LEVEL SECURITY/);
+    expect(s).toMatch(/REVOKE ALL ON vacaciones_historico_quincenas FROM anon, authenticated/);
+  });
+  it("los estados de la migración son exactamente los que escribe el servicio de reproceso", () => {
+    const { ESTADOS } = require("../services/asistencia/reprocesoQuincenas");
+    const enSql = [...sinComentarios(MIGRACION).match(/CHECK \(estado IN \(([^)]*)\)/)[1].matchAll(/'([a-z_]+)'/g)].map((m) => m[1]).sort();
+    expect(enSql).toEqual(Object.keys(ESTADOS).sort());
+  });
+});
+
 describe("migración 015: festivos oficiales 2025", () => {
   it.each([["la migración", MIGRACION], ["init.sql", INIT]])("%s siembra exactamente los 7 festivos calculados por regla, sin pisar datos", (_n, sql) => {
     const bloque = sinComentarios(sql).split("INSERT INTO calendario_laboral")[1];

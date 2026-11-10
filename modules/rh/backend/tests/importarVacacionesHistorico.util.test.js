@@ -51,6 +51,18 @@ describe("prepararFilaHistorico", () => {
     expect(U.prepararFilaHistorico("x").error).toMatch(/formato/);
     expect(U.prepararFilaHistorico({ ...base, observaciones: "x".repeat(501) }).error).toMatch(/Observaciones/);
   });
+  it("alcance desde 2025 (M-6): fecha_inicial anterior al 2025-01-01 es error aunque el calendario de ese año exista", () => {
+    expect(U.FECHA_MINIMA).toBe("2025-01-01");
+    expect(U.prepararFilaHistorico({ ...base, fecha_inicial: "2024-12-30", fecha_final: "2025-01-03" }).error).toMatch(/solo carga el histórico desde 2025/);
+    expect(U.prepararFilaHistorico({ ...base, fecha_inicial: "2025-01-01", fecha_final: "2025-01-03" }).error).toBeUndefined();
+  });
+  it("columna opcional Días: vacía = null; entero (incluido '5.0' de Excel) se conserva; basura, negativos, decimales y >366 son error", () => {
+    expect(U.prepararFilaHistorico(base).fila.dias).toBeNull();
+    expect(U.prepararFilaHistorico({ ...base, dias: "5" }).fila.dias).toBe(5);
+    expect(U.prepararFilaHistorico({ ...base, dias: "5.0" }).fila.dias).toBe(5);
+    expect(U.prepararFilaHistorico({ ...base, dias: 0 }).fila.dias).toBe(0);
+    for (const malo of ["abc", "-1", "2.5", "367", "1e2", { x: 1 }]) expect(U.prepararFilaHistorico({ ...base, dias: malo }).error).toMatch(/Días/);
+  });
   it("la nómina de Excel '101.0' es 101", () => {
     expect(U.prepararFilaHistorico({ ...base, numero_nomina: "101.0" }).fila.numero_nomina).toBe("101");
   });
@@ -195,6 +207,25 @@ describe("planificar", () => {
     expect(pasada.futura).toBe(false);
   });
 
+  it("columna Días (C-2): si difiere del cálculo del servidor es ADVERTENCIA con ambos valores y manda el servidor; si coincide o falta no avisa", () => {
+    const ctx = contexto({ empleados: [A], noHabiles: ["2025-02-03"] }); // 3-feb festivo: 4 hábiles
+    const [dif, igual, sin, cero] = U.planificar([
+      filaOk(2, "7001", "2025-02-03", "2025-02-07", { dias: 5 }),
+      filaOk(3, "7001", "2025-03-10", "2025-03-14", { dias: 5 }),
+      filaOk(4, "7001", "2025-04-07", "2025-04-08", { dias: null }),
+      filaOk(5, "7001", "2025-05-05", "2025-05-05", { dias: 0 }),
+    ], ctx);
+    expect(dif.estado).toBe("crear");
+    expect(dif.segmentos[0].dias).toBe(4);
+    expect(dif.avisos.some((a) => /el archivo dice 5 días y el servidor calculó 4/.test(a))).toBe(true);
+    expect(igual.avisos.some((a) => /el archivo dice/.test(a))).toBe(false);
+    expect(sin.avisos.some((a) => /el archivo dice/.test(a))).toBe(false);
+    expect(cero.avisos.some((a) => /el archivo dice 0 días y el servidor calculó 1/.test(a))).toBe(true);
+  });
+  it("Días de un cruce de año se compara contra la SUMA de los tramos", () => {
+    const [r] = U.planificar([filaOk(2, "7001", "2025-12-29", "2026-01-02", { dias: 4 })], contexto({ empleados: [A], noHabiles: ["2026-01-01"] }));
+    expect(r.avisos.some((a) => /el archivo dice/.test(a))).toBe(false); // 3 + 1 = 4
+  });
   it("año sin festivos oficiales cargados = error (no se calcularían bien los días)", () => {
     const [r] = U.planificar([filaOk(2, "7001", "2024-05-06", "2024-05-07")], contexto({ empleados: [A], anios: [2025] }));
     expect(r.estado).toBe("error");
@@ -278,6 +309,33 @@ describe("huella de vista previa", () => {
     expect(U.huellaValida(5, UUID, { ...fila, observaciones: "x" }, h)).toBe(false);
     expect(U.huellaValida(6, UUID, fila, h)).toBe(false);
     expect(U.huellaValida(5, OTRO_UUID, fila, h)).toBe(false);
+  });
+  it("incluye la columna Días en la firma: cambiarla invalida la huella", () => {
+    const h = U.crearHuella(5, UUID, { ...fila, dias: 5 });
+    expect(U.huellaValida(5, UUID, { ...fila, dias: 5 }, h)).toBe(true);
+    expect(U.huellaValida(5, UUID, { ...fila, dias: 6 }, h)).toBe(false);
+    expect(U.huellaValida(5, UUID, { ...fila, dias: null }, h)).toBe(false);
+  });
+  it("la clave se DERIVA con etiqueta propia (importar-vacaciones-historico-v1): una huella firmada con el secreto crudo o con otra etiqueta no vale, y un secreto dedicado cambia la clave", () => {
+    const crypto = require("crypto");
+    const prev = { jwt: process.env.SUPABASE_JWT_SECRET, ded: process.env.VACACIONES_HISTORICO_HUELLA_SECRET };
+    process.env.SUPABASE_JWT_SECRET = "secreto-de-prueba-largo-0123456789";
+    delete process.env.VACACIONES_HISTORICO_HUELLA_SECRET;
+    try {
+      const vence = Date.now() + 60000;
+      const payload = `${vence}|${JSON.stringify([5, UUID, 2, "7001", "", "2025-03-10", "2025-03-14", null, ""])}`;
+      const conCrudo = `${vence}.${crypto.createHmac("sha256", process.env.SUPABASE_JWT_SECRET).update(payload).digest("hex")}`;
+      expect(U.huellaValida(5, UUID, fila, conCrudo)).toBe(false);
+      const clave = crypto.createHmac("sha256", process.env.SUPABASE_JWT_SECRET).update("importar-vacaciones-historico-v1").digest();
+      const derivada = `${vence}.${crypto.createHmac("sha256", clave).update(payload).digest("hex")}`;
+      expect(U.huellaValida(5, UUID, fila, derivada)).toBe(true);
+      const h = U.crearHuella(5, UUID, fila);
+      process.env.VACACIONES_HISTORICO_HUELLA_SECRET = "otro-secreto-dedicado-0123456789";
+      expect(U.huellaValida(5, UUID, fila, h)).toBe(false);
+    } finally {
+      if (prev.jwt === undefined) delete process.env.SUPABASE_JWT_SECRET; else process.env.SUPABASE_JWT_SECRET = prev.jwt;
+      if (prev.ded === undefined) delete process.env.VACACIONES_HISTORICO_HUELLA_SECRET; else process.env.VACACIONES_HISTORICO_HUELLA_SECRET = prev.ded;
+    }
   });
   it("caduca a los 30 minutos y rechaza basura", () => {
     const t0 = 1_700_000_000_000;

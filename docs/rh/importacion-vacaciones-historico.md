@@ -5,7 +5,8 @@ tiene `rh/Empleados:edición` (**rh_admin** y **super_admin**; `portal_admin` no
 `.xls` y `.csv`; máximo **1 000 filas y 1 MB** por archivo. Todos los datos de la plantilla de ejemplo son ficticios.
 
 Sirve para cargar de una vez las vacaciones que los empleados ya disfrutaron (desde 2025): una fila = una salida (empleado, fecha inicial,
-fecha final). No pasa por solicitud, aprobación ni avisos, no cuenta contra el cupo del departamento y no bloquea fechas pasadas.
+fecha final). No pasa por solicitud, aprobación ni avisos y no bloquea fechas. **Alcance: desde el 1 de enero de 2025** (una fecha inicial anterior es error de fila).
+Las filas ya disfrutadas no cuentan en el cupo; las **futuras** aceptadas como aprobadas **sí** ocupan cupo (ver "Qué pasa con los cupos").
 
 ## Columnas
 
@@ -13,6 +14,7 @@ fecha final). No pasa por solicitud, aprobación ni avisos, no cuenta contra el 
 |---|---|
 | Número de nómina / CURP | Una basta. Si vienen las dos deben ser del **mismo** empleado. La nómina se compara sin distinguir mayúsculas; `0123` y `123` **no** son la misma (error de "posible duplicado": corrígelo). Una nómina o CURP que coincide con más de un empleado es error. |
 | Fecha inicial / Fecha final | Obligatorias. `AAAA-MM-DD`, `DD/MM/AAAA`, serial de Excel o celda con formato fecha. Máximo 366 días por fila. |
+| Días | Opcional (entero 0-366, `5.0` de Excel vale 5): los días hábiles según el archivo. El servidor **siempre** usa su propio cálculo; si difiere sale la advertencia "el archivo dice N días y el servidor calculó M" (en un cruce de año se compara contra la suma de los tramos). |
 | Observaciones | Opcional (500 caracteres). Se guarda en la solicitud. |
 
 ## Qué hace cada fila
@@ -24,13 +26,15 @@ fecha final). No pasa por solicitud, aprobación ni avisos, no cuenta contra el 
   cada uno con su periodo, sus días y su saldo.
 * **Días hábiles** los calcula el servidor: lunes a viernes sin festivos oficiales ni descansos otorgados del Calendario. Un tramo sin días hábiles no
   se carga (aviso); una fila sin ningún día hábil es error. Un Día Actividad Empresa en el rango solo avisa (no bloquea: es histórico).
-* `dias_pendientes_inicial/final` se calculan en orden cronológico por empleado y periodo, partiendo de lo ya aprobado en la BD; lo ya guardado nunca
-  se recalcula. Si un empleado tiene filas de un mismo periodo en lotes distintos y desordenadas por fecha, sus snapshots reflejan el orden de
-  aplicación (el saldo mostrado en pantalla siempre es dinámico y correcto).
+* `dias_pendientes_inicial/final` (y `dias_disfrutados`) se calculan en orden cronológico (`fecha_inicial`) por empleado y periodo, partiendo de lo ya
+  aprobado en la BD **fuera del lote**. La vista previa lo calcula sobre el archivo completo; la aplicación va por lotes de 100, así que al terminar los
+  lotes el paso final (`POST /quincenas` con el `lote_id`, bajo los mismos candados) **recalcula los snapshots del lote entero en orden por fecha**:
+  el resultado coincide con la vista previa aunque una fila anterior en fecha llegue en un lote posterior. Idempotente. Lo aprobado fuera del lote
+  nunca se recalcula.
 * **Saldo negativo** = advertencia (y conteo de empleados): se carga igual.
 * **Fechas futuras** se aceptan como aprobadas y se marcan "FUTURA" en la vista previa. Una solicitud pendiente real que se apruebe después puede
   dar 409 por saldo; el histórico sí resta saldo.
-* **Errores** (no se carga nada de esa fila): traslape con una solicitud pendiente/aprobada del empleado (de cualquier origen) o con una fila anterior
+* **Errores** (no se carga nada de esa fila): fecha inicial anterior al 2025-01-01, traslape con una solicitud pendiente/aprobada del empleado (de cualquier origen) o con una fila anterior
   del archivo (la segunda es el error), fecha anterior al ingreso, posterior a la baja, empleado no encontrado, el empleado del propio usuario que
   importa ("nunca lo propio"), año sin festivos oficiales cargados.
 * Un empleado **de baja** se permite si el rango cae dentro de su vigencia (ingreso ... baja). Sin fecha de ingreso es advertencia.
@@ -66,27 +70,44 @@ El motor de asistencia solo califica días desde `analisis_desde` (por omisión 
   (cierre manual a nombre de quien importa). Usa los servicios del motor (`reabrirPeriodo`/`cerrarPeriodo`) y su candado 4501; corre **después** del COMMIT
   del lote, nunca dentro de la transacción de la importación.
 * Si el recálculo o el cierre **falla**, o quedan días `pendiente` por calificar, la quincena **queda ABIERTA** (nunca cerrada con datos a medias) y se
-  reporta. Quedará con `no_cerrar_automatico = true`: ciérrala a mano en Asistencia > Periodos cuando se resuelva. Si el motor está ocupado (esperó 8 s)
-  la quincena **no se toca** y sigue cerrada: pide reprocesar (`POST /api/vacaciones/historico/quincenas` con el mismo `lote_id`) o reábrela a mano.
+  reporta con su id y fechas. Si el motor está ocupado (esperó 8 s) la quincena **no se toca** y sigue cerrada.
+* **El reproceso es REINTENTABLE.** Al aplicar cada lote (dentro de su transacción) se registran las quincenas afectadas en
+  `vacaciones_historico_quincenas` (estado por lote y quincena: `pendiente -> reabriendo -> reabierta -> cerrada`, o `ocupado`, `cerrada_sin_tocar`,
+  `abierta_recalculo`, `abierta_cierre`, `abierta_pendientes`, `omitida`; RLS deny-all). Todo lo que no es `cerrada` ni `omitida` se reintenta con:
+  el botón **"Reintentar quincenas pendientes"** del reporte (ese lote), el **banner de la vista previa** (lo pendiente de TODOS los lotes, aunque se haya
+  cerrado el diálogo o se haya cortado la conexión), `POST /quincenas` (con `lote_id`, o sin él para todos) y `POST /anular` (también con `anuladas: 0`).
+  Un reintento retoma una quincena que la importación dejó abierta con `cerrarPeriodo` (sin reabrirla otra vez); **nunca cierra una quincena que RH tenía
+  abierta** (queda `omitida`). Si el proceso muere entre reabrir y anotarlo, el estado `reabriendo` hace que se retome. El paso final de la pantalla tiene
+  un tiempo máximo de 2 min (luego avisa y deja el botón; el servidor sigue). Un reproceso del mismo lote ya en curso responde 409.
+* `no_cerrar_automatico`: `reabrirPeriodo` lo deja en `true`; la importación guarda el valor previo (`no_cerrar_previo`) y lo **restaura al volver a cerrar**.
+  Mientras una quincena queda abierta por un fallo conserva `true` (el auto-cierre no la toma) hasta que el reintento o RH (Asistencia > Periodos) la cierre.
+* **Reabrir recalcula a TODOS los empleados de la quincena** (la unidad del motor es la quincena, no el empleado): un cambio posterior de turno o de
+  parámetros se aplica a todos al recalcular. La vista previa dice cuántas quincenas se reabrirán; el detalle por empleado no se muestra.
 * Filas anteriores a `analisis_desde` no afectan al motor: no reabren nada.
 * Cada reapertura y cierre queda en auditoría (`REABRIR_PERIODO` / `CERRAR_PERIODO` con `origen: importar_vacaciones`) y un resumen `IMPORTAR_VAC_QUINC`.
   Cada quincena reabierta aumenta `veces_reabierto`. La operación puede tardar (recalcula quincenas completas); es normal.
 
 ## Qué pasa con los cupos
 
-Nada: el histórico **no consume ni valida cupo** y no bloquea fechas. Solo cuenta en el cupo de los días pasados (`ocupacionPorDia` cuenta aprobadas del
-departamento), por lo que no afecta a solicitudes futuras. Lo mismo para las fechas futuras cargadas como aprobadas: **sí** ocupan cupo esos días.
+* El importador **no valida cupo** ni bloquea fechas, y no notifica a nadie.
+* Las filas con días **ya pasados** (antes de hoy, America/Mexico_City) **no cuentan** en cupo ni en ocupación: no afectan a nadie.
+* Las **futuras** aceptadas como aprobadas **sí** cuentan, día por día desde hoy (`ocupacionPorDia` y `contarSolicitudesEnFecha`): son ausencias reales ya
+  aprobadas, así que pueden llenar el cupo del departamento y una solicitud real del mismo día recibirá 409 de cupo. Ojo: el departamento es el **actual**
+  del empleado (snapshot del día de la carga).
 
 ## Concurrencia y límites
 
+* La no-traslapación NO la impone un `EXCLUDE gist` en la BD (decisión: sin `btree_gist` para esto): la validan el código bajo el candado 4217 del empleado
+  (importación, alta y aprobación) y el índice único parcial solo cubre el rango idéntico. Una ruta nueva que escriba sin esos candados podría traslapar.
 * Candado de aplicación **4801** (clave 1) por lote y luego **4217** por cada empleado (mismo candado que crear/aprobar vacaciones) en orden ascendente
   de id: un alta manual de vacaciones simultánea y la importación **nunca** dejan dos filas vigentes traslapadas. Lock timeout 3 s: si hay otra
-  importación en curso el lote responde **409** y no se aplicó nada (la pantalla reintenta 3 veces). Máximo 2 lotes simultáneos por proceso.
+  importación en curso el lote responde **409** y no se aplicó nada (la pantalla reintenta 3 veces). Máximo 2 lotes simultáneos por proceso. Si el lock_timeout ocurre esperando a **un empleado** (alta o aprobación suya en curso) el mensaje lo dice
+  ("operación de vacaciones en curso de uno de los empleados del lote") y no habla de otra importación.
 * Vista previa: 1 000 filas por petición (la ruta admite 1 MB); aplicación: 200 por petición (el navegador envía 100).
 
 ## Auditoría
 
-`IMPORTAR_VACACIONES` (por lote), `IMPORTAR_VAC_QUINC`, `REABRIR_PERIODO`, `CERRAR_PERIODO` y `ANULAR_VAC_HIST`: **solo conteos e ids** (`lote_id`, filas,
+`IMPORTAR_VACACIONES` (por lote, **dentro de la transacción del lote**: si no se puede registrar, el lote no se aplica y responde 500; igual `ANULAR_VAC_HIST`), `IMPORTAR_VAC_QUINC`, `REABRIR_PERIODO`, `CERRAR_PERIODO` y `ANULAR_VAC_HIST`: **solo conteos e ids** (`lote_id`, filas,
 registros, días, ids de solicitudes y de quincenas). Nunca nombres, nóminas, CURP ni fechas. La consola del servidor no imprime datos de filas.
 
 ## Cómo revertir un lote
@@ -104,7 +125,18 @@ POST /api/vacaciones/historico/anular      (rh_admin o super_admin)
   se puede volver a cargar.
 * Toma los mismos candados (4801 y 4217 por empleado) y reprocesa las quincenas cerradas que esas filas tocaban (misma regla de arriba).
 * Auditoría `ANULAR_VAC_HIST` con conteos e ids. Un lote sin filas vigentes devuelve `anuladas: 0`.
+* La respuesta de cada lote de `importar` incluye `lote_id`. **No hay botón de anular**: es una acción de operación (B-6, pendiente de decisión).
+* Un lote anulado **podría volver a aplicarse** reenviando el mismo payload dentro de los 30 min de vigencia de la huella (B-1: no hay estado de lote anulado).
+  Las filas anuladas se ven como "Rechazado" con motivo técnico para el empleado y su jefe (B-5), y `fecha_solicitud` es la de la importación y
+  `fecha_regreso` queda vacía (B-5/B-6, aceptado).
 * No hay botón: es una acción de operación. Ejemplo con la sesión de RH: `curl -X POST https://<host>/api/vacaciones/historico/anular -H "Authorization: Bearer <token>" -H "Content-Type: application/json" -d '{"lote_id":"<uuid>","confirmar":true}'`.
+
+## Huella de la vista previa
+
+HMAC-SHA256 por fila, atada a usuario + `lote_id` + fila (incluida la columna Días), vigencia 30 min. La clave se **deriva con etiqueta propia**
+(`importar-vacaciones-historico-v1`), nunca se firma con el secreto crudo de GoTrue. Se puede fijar un secreto dedicado con
+`VACACIONES_HISTORICO_HUELLA_SECRET`; sin él se deriva de `SUPABASE_JWT_SECRET` y, sin ninguno, de uno aleatorio por proceso (con varias réplicas, una vista
+previa servida por otra réplica se rechaza: fail-closed, hay que verificar de nuevo). La vista previa no limita su concurrencia (consume el pool compartido).
 
 ## Verificación
 

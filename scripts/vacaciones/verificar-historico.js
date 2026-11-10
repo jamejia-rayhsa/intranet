@@ -23,7 +23,6 @@ Object.assign(process.env, {
   POSTGRES_USER: decodeURIComponent(URL_PG.username), POSTGRES_PASSWORD: decodeURIComponent(URL_PG.password), SUPABASE_JWT_SECRET: SECRETO,
 });
 const Motor = require("../../modules/rh/backend/services/asistencia/motorAsistencia");
-const { reprocesarQuincenas } = require("../../modules/rh/backend/services/asistencia/reprocesoQuincenas");
 
 const pg = new Pool({ connectionString: A.pg, max: 6 });
 const q = (sql, p) => pg.query(sql, p);
@@ -168,6 +167,8 @@ async function main() {
       fila(18, E.A, "2025-02-08", "2025-02-09"), // sábado y domingo -> sin hábiles
       fila(19, E.A, "2024-05-06", "2024-05-07"), // año sin festivos oficiales cargados
       { _fila: 20, numero_nomina: "99999", fecha_inicial: "2025-09-01", fecha_final: "2025-09-02" }, // no existe
+      fila(21, E.A, "2028-05-01", "2028-05-02"), // año sin festivos oficiales cargados
+      { _fila: 22, numero_nomina: E.A.nomina, fecha_inicial: "2025-10-06", fecha_final: "2025-10-10", dias: "4" }, // Días del archivo (4) difiere del cálculo (5)
     ];
     const v = await http(b, "POST", "/api/vacaciones/historico/verificar", T, { filas });
     ok("la vista previa responde 200", v.estado === 200, JSON.stringify(v.json).slice(0, 200));
@@ -191,7 +192,9 @@ async function main() {
     ok("solo CURP basta", f(16).estado === "crear");
     ok("descanso otorgado excluido: 2 días", f(17).segmentos[0].dias === 2);
     ok("rango solo de fin de semana = error", f(18).estado === "error");
-    ok("año sin festivos oficiales = error", f(19).estado === "error" && /festivos oficiales/.test(f(19).motivo));
+    ok("fecha_inicial anterior a 2025-01-01 = error (M-6)", f(19).estado === "error" && /desde 2025/.test(f(19).motivo), f(19).motivo);
+    ok("año sin festivos oficiales = error", f(21).estado === "error" && /festivos oficiales/.test(f(21).motivo));
+    ok("columna Días distinta del cálculo = advertencia con ambos valores y se usa el servidor (C-2)", f(22).estado === "crear" && f(22).segmentos[0].dias === 5 && f(22).avisos.some((a) => /el archivo dice 4 días y el servidor calculó 5/.test(a)), JSON.stringify(f(22)));
     ok("empleado inexistente = error", f(20).estado === "error");
     ok("la vista previa no devuelve nómina ni CURP de la BD", !JSON.stringify(D).includes(E.D.curp));
 
@@ -211,9 +214,9 @@ async function main() {
     const r1 = await http(b, "POST", "/api/vacaciones/historico/importar", T, { filas: con(filas), lote_id: lote, confirmar: true });
     ok("importar = 200", r1.estado === 200, JSON.stringify(r1.json).slice(0, 300));
     const dt = r1.json.datos;
-        ok(`registros creados (${dt.insertados})`, dt.insertados === 10, String(dt.insertados));
-    ok("errores reportados por fila", dt.errores.length === 10, String(dt.errores.length));
-    ok("cada solicitud histórica: aprobado, origen, autoriza, lote, sin fecha_autoriza", (await cuenta(`origen='historico' AND estatus='aprobado' AND autoriza_id IS NULL AND autoriza_nombre='Importación histórica' AND fecha_autoriza IS NULL AND lote_importacion='${lote}'`)) === 10);
+        ok(`registros creados (${dt.insertados})`, dt.insertados === 11, String(dt.insertados));
+    ok("errores reportados por fila", dt.errores.length === 11, String(dt.errores.length));
+    ok("cada solicitud histórica: aprobado, origen, autoriza, lote, sin fecha_autoriza", (await cuenta(`origen='historico' AND estatus='aprobado' AND autoriza_id IS NULL AND autoriza_nombre='Importación histórica' AND fecha_autoriza IS NULL AND lote_importacion='${lote}'`)) === 11);
     const cruce = (await q("SELECT periodo, dias_a_disfrutar, dias_periodo, antiguedad, dias_pendientes_inicial, dias_pendientes_final, dias_disfrutados FROM solicitudes_vacaciones WHERE empleado_id=$1 AND fecha_inicial IN ('2025-12-29','2026-01-01') ORDER BY periodo", [E.A.id])).rows;
     ok("cruce de año: periodos 2025 y 2026 con saldo coherente", cruce.length === 2 && cruce[0].periodo === 2025 && cruce[1].periodo === 2026 && cruce[0].dias_pendientes_final === cruce[0].dias_pendientes_inicial - cruce[0].dias_a_disfrutar, JSON.stringify(cruce));
     const ant = (await q("SELECT antiguedad, dias_periodo FROM solicitudes_vacaciones WHERE empleado_id=$1 AND periodo=2025 LIMIT 1", [E.A.id])).rows[0];
@@ -223,7 +226,7 @@ async function main() {
     const total1 = await cuenta("origen='historico'");
     const r2 = await http(b, "POST", "/api/vacaciones/historico/importar", T, { filas: con(filas), lote_id: lote, confirmar: true });
     ok("reimportar el mismo archivo no duplica", r2.estado === 200 && (await cuenta("origen='historico'")) === total1 && r2.json.datos.insertados === 0, JSON.stringify(r2.json && r2.json.datos && r2.json.datos.insertados));
-    ok("las filas ya cargadas salen como 'sin cambios' (duplicados)", r2.json.datos.duplicados === 9, String(r2.json.datos.duplicados));
+    ok("las filas ya cargadas salen como 'sin cambios' (duplicados)", r2.json.datos.duplicados === 10, String(r2.json.datos.duplicados));
     const vv = await http(b, "POST", "/api/vacaciones/historico/verificar", T, { filas });
     ok("la nueva vista previa marca las ya cargadas como omitir", vv.json.datos.filas.find((x) => x.fila === 4).estado === "omitir");
 
@@ -293,28 +296,45 @@ async function main() {
     const aud = await q("SELECT accion FROM auditoria WHERE accion IN ('REABRIR_PERIODO','CERRAR_PERIODO','IMPORTAR_VAC_QUINC') AND registro_id IN ($1,$2)", [String(pid["2026-10-01"]), imp.lote]);
     ok("auditoría de reapertura, cierre y resumen", ["REABRIR_PERIODO", "CERRAR_PERIODO", "IMPORTAR_VAC_QUINC"].every((a) => aud.rows.some((x) => x.accion === a)), JSON.stringify(aud.rows));
 
-    seccion("Fallo simulado del recálculo y del cierre: la quincena queda ABIERTA");
+    seccion("Fallo del recálculo y del cierre: ABIERTA, estado persistente y REINTENTO hasta consistencia");
+    const estadoQ = async (idPeriodo) => (await q("SELECT estado, no_cerrar_automatico, veces_reabierto FROM asistencia_periodos WHERE id=$1", [idPeriodo])).rows[0];
+    const filaQ = async (idPeriodo) => (await q("SELECT estado, no_cerrar_previo, intentos FROM vacaciones_historico_quincenas WHERE periodo_id=$1 ORDER BY fecha_creacion DESC LIMIT 1", [idPeriodo])).rows[0];
     // 1) recálculo: un trigger hace fallar la escritura de asistencia del empleado K en la quincena
     await q(`CREATE OR REPLACE FUNCTION vh_falla() RETURNS trigger LANGUAGE plpgsql AS $f$ BEGIN RAISE EXCEPTION 'fallo simulado'; END $f$`);
     await q(`CREATE TRIGGER vh_falla_diaria BEFORE INSERT OR UPDATE ON asistencia_diaria FOR EACH ROW WHEN (NEW.empleado_id = ${K} AND NEW.fecha = '2026-10-21') EXECUTE FUNCTION vh_falla()`);
     const imp2 = await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "7101", fecha_inicial: "2026-10-19", fecha_final: "2026-10-21" }]);
     const q2 = imp2.qn.json.datos.quincenas;
-    const est2 = (await q("SELECT estado FROM asistencia_periodos WHERE id=$1", [pid["2026-10-16"]])).rows[0].estado;
-    ok("recálculo con fallo: la quincena queda ABIERTA y se reporta", q2.length === 1 && q2[0].resultado === "abierta_recalculo" && est2 === "abierto", JSON.stringify(q2) + est2);
+    ok("recálculo con fallo: la quincena queda ABIERTA y se reporta como pendiente", q2.length === 1 && q2[0].resultado === "abierta_recalculo" && imp2.qn.json.datos.pendientes === true && (await estadoQ(pid["2026-10-16"])).estado === "abierto", JSON.stringify(q2));
+    ok("el estado queda PERSISTIDO por lote (abierta_recalculo, flag previo guardado)", (await filaQ(pid["2026-10-16"])).estado === "abierta_recalculo" && (await filaQ(pid["2026-10-16"])).no_cerrar_previo === false);
     ok("el reporte no trae texto de PostgreSQL", !JSON.stringify(imp2.qn.json).includes("fallo simulado"));
+    const vp = await http(b, "POST", "/api/vacaciones/historico/verificar", T, { filas: [fila(2, E.A, "2025-02-10", "2025-02-12")] });
+    ok("la vista previa avisa de las quincenas pendientes de importaciones anteriores (banner)", vp.json.datos.quincenas_pendientes >= 1, String(vp.json.datos.quincenas_pendientes));
+    // anular con el fallo activo: anula, el reproceso vuelve a fallar; luego anular OTRA VEZ (anuladas = 0) reintenta el pendiente
+    const an1 = await http(b, "POST", "/api/vacaciones/historico/anular", T, { lote_id: imp2.lote, confirmar: true });
+    ok("anular con el fallo activo: anula 1 y la quincena sigue ABIERTA/pendiente", an1.estado === 200 && an1.json.datos.anuladas === 1 && an1.json.datos.pendientes === true && (await estadoQ(pid["2026-10-16"])).estado === "abierto", JSON.stringify(an1.json).slice(0, 300));
     await q("DROP TRIGGER vh_falla_diaria ON asistencia_diaria");
+    const an2 = await http(b, "POST", "/api/vacaciones/historico/anular", T, { lote_id: imp2.lote, confirmar: true });
+    const e2 = await estadoQ(pid["2026-10-16"]);
+    ok("anular otra vez (anuladas = 0) REINTENTA y la quincena se cierra de nuevo", an2.json.datos.anuladas === 0 && an2.json.datos.pendientes === false && e2.estado === "cerrado", JSON.stringify(an2.json).slice(0, 300));
+    ok("no_cerrar_automatico quedó coherente: restaurado al valor previo (false)", e2.no_cerrar_automatico === false);
+    const reab1 = e2.veces_reabierto;
     // 2) cierre: el trigger impide pasar la quincena a 'cerrado'
-    await q(`CREATE TRIGGER vh_falla_cierre BEFORE UPDATE ON asistencia_periodos FOR EACH ROW WHEN (NEW.estado = 'cerrado') EXECUTE FUNCTION vh_falla()`);
-    await q("UPDATE asistencia_periodos SET estado='cerrado', cerrado_en=NOW(), tipo_cierre='manual' WHERE id=$1", [pid["2026-10-01"]]).catch(() => {});
-    await q("DROP TRIGGER vh_falla_cierre ON asistencia_periodos");
-    await q("UPDATE asistencia_periodos SET estado='cerrado', cerrado_en=NOW(), tipo_cierre='manual' WHERE id=$1 AND estado='abierto'", [pid["2026-10-16"]]);
     await q(`CREATE TRIGGER vh_falla_cierre BEFORE UPDATE ON asistencia_periodos FOR EACH ROW WHEN (NEW.estado = 'cerrado' AND OLD.estado = 'abierto') EXECUTE FUNCTION vh_falla()`);
-    const rr = await reprocesarQuincenas({ quincenas: [{ id: pid["2026-10-16"], fecha_inicio: "2026-10-16", fecha_fin: "2026-10-31" }], usuarioId: U.rh_admin.id, esperaMs: 3000 });
-    const est3 = (await q("SELECT estado FROM asistencia_periodos WHERE id=$1", [pid["2026-10-16"]])).rows[0].estado;
-    ok("cierre con fallo: la quincena queda ABIERTA y se reporta", rr[0].resultado === "abierta_cierre" && est3 === "abierto", JSON.stringify(rr) + est3);
+    const imp3 = await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "7101", fecha_inicial: "2026-10-22", fecha_final: "2026-10-23" }]);
+    const e3 = await estadoQ(pid["2026-10-16"]);
+    ok("cierre con fallo: la quincena queda ABIERTA (flag true) y se reporta", imp3.qn.json.datos.quincenas.some((x) => x.resultado === "abierta_cierre") && e3.estado === "abierto" && e3.no_cerrar_automatico === true, JSON.stringify(imp3.qn.json.datos.quincenas));
     await q("DROP TRIGGER vh_falla_cierre ON asistencia_periodos");
-    const c3 = await Motor.cerrarPeriodo({ id: pid["2026-10-16"], usuarioId: U.rh_admin.id, esperaMs: 3000 });
-    ok("RH puede cerrarla a mano después (queda cerrada)", c3.codigo === "ok");
+    const rt = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
+    const e4 = await estadoQ(pid["2026-10-16"]);
+    ok("reintento SIN lote (todos los lotes): se cierra, sin reabrir otra vez, y el flag vuelve a false", rt.estado === 200 && rt.json.datos.pendientes === false && e4.estado === "cerrado" && e4.no_cerrar_automatico === false && e4.veces_reabierto === reab1 + 1, JSON.stringify([rt.json && rt.json.datos, e4, reab1]));
+    ok("una quincena abierta por RH (no por la importación) nunca la cierra el reintento", await (async () => {
+      await q("UPDATE asistencia_periodos SET estado='abierto', reabierto_en=NOW(), no_cerrar_automatico=true WHERE id=$1", [pid["2026-09-16"]]);
+      await q("INSERT INTO vacaciones_historico_quincenas (lote_importacion, periodo_id, estado) VALUES ($1,$2,'pendiente')", [crypto.randomUUID(), pid["2026-09-16"]]);
+      const r = await http(b, "POST", "/api/vacaciones/historico/quincenas", T, {});
+      const e = await estadoQ(pid["2026-09-16"]);
+      await q("UPDATE asistencia_periodos SET estado='cerrado', cerrado_en=NOW(), tipo_cierre='manual', no_cerrar_automatico=false WHERE id=$1", [pid["2026-09-16"]]);
+      return r.estado === 200 && e.estado === "abierto";
+    })());
 
     seccion("Concurrencia con el motor");
     let errores500 = 0;
@@ -338,6 +358,44 @@ async function main() {
     const re = await importarArchivo(b, T, arch);
     ok("después de anular se puede volver a cargar el mismo rango", re.resp[0].json.datos.insertados === 2, JSON.stringify(re.resp[0].json));
     ok("anular no toca solicitudes reales ni de otros lotes", (await cuenta("origen='solicitud' AND estatus='pendiente'")) >= 1 && (await cuenta("origen='historico' AND estatus='aprobado'")) > 0);
+
+    seccion("Correcciones de la revisión: cupo, snapshots, auditoría transaccional, bloqueos");
+    // C-1: un histórico FUTURO llena el cupo (cupo 1); uno PASADO no
+    const nuevoEmp = async (nom) => (await q("INSERT INTO empleados (nombre, apellido_paterno, numero_nomina, estatus, fecha_ingreso, departamento_id) VALUES ($1,'Cupo',$2,'activo','2020-01-01',$3) RETURNING id", [nom, `C${nom}`, S.d])).rows[0].id;
+    const X1 = await nuevoEmp("X1"); const X2 = await nuevoEmp("X2"); const X3 = await nuevoEmp("X3");
+    await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "CX1", fecha_inicial: "2027-03-01", fecha_final: "2027-03-03" }, { _fila: 3, numero_nomina: "CX1", fecha_inicial: "2025-08-11", fecha_final: "2025-08-13" }], { quincenas: false });
+    ok("el histórico futuro quedó cargado como aprobado (futuras aceptadas)", (await cuenta(`empleado_id=${X1} AND origen='historico' AND estatus='aprobado'`)) === 2);
+    const futuro = await http(b, "POST", "/api/vacaciones", T, { empleado_id: X2, fecha_inicial: "2027-03-02", fecha_final: "2027-03-02" });
+    ok("C-1: un histórico FUTURO ocupa el cupo: la solicitud real del mismo día da 409 por cupo lleno", futuro.estado === 409 && /cupo de vacaciones/.test(futuro.json.mensaje), JSON.stringify(futuro));
+    const pasado = await http(b, "POST", "/api/vacaciones", T, { empleado_id: X2, fecha_inicial: "2025-08-12", fecha_final: "2025-08-12" });
+    ok("C-1: un histórico PASADO NO cuenta en cupo: la solicitud real de ese día se acepta", pasado.estado === 201, JSON.stringify(pasado));
+    const oc = await q("SELECT COUNT(*) FROM solicitudes_vacaciones WHERE empleado_id=$1 AND estatus='pendiente'", [X2]);
+    ok("ningún histórico notifica ni bloquea fechas (sin Día Actividad en su rango)", Number(oc.rows[0].count) === 1);
+    // M-3: snapshots coherentes con lotes de 100 (la fila de fecha ANTERIOR llega en el lote 2)
+    const SN = await nuevoEmp("SN");
+    const relleno = Array.from({ length: 99 }, (_, i) => ({ _fila: i + 2, numero_nomina: "88888", fecha_inicial: "2025-09-01", fecha_final: "2025-09-02" }));
+    const arch3 = [...relleno, { _fila: 101, numero_nomina: "CSN", fecha_inicial: "2025-09-08", fecha_final: "2025-09-12" }, { _fila: 102, numero_nomina: "CSN", fecha_inicial: "2025-06-02", fecha_final: "2025-06-06" }];
+    const m3 = await importarArchivo(b, T, arch3);
+    const snaps = (await q("SELECT fecha_inicial::text AS fi, dias_disfrutados, dias_pendientes_inicial, dias_pendientes_final FROM solicitudes_vacaciones WHERE empleado_id=$1 AND origen='historico' ORDER BY fecha_inicial", [SN])).rows;
+    const prev = m3.v.json.datos.filas.filter((x) => x.fila >= 101);
+    ok("M-3: en lotes distintos los snapshots quedan en orden por fecha (20→15 y 15→10) y coinciden con la vista previa", snaps.length === 2 && snaps[0].dias_pendientes_inicial === 20 && snaps[0].dias_pendientes_final === 15 && snaps[1].dias_pendientes_inicial === 15 && snaps[1].dias_pendientes_final === 10 && prev.find((x) => x.fila === 102).segmentos[0].saldo_antes === 20 && prev.find((x) => x.fila === 101).segmentos[0].saldo_antes === 15, JSON.stringify([snaps, prev.map((x) => x.segmentos)]));
+    // M-5: si la auditoría falla, el lote NO se aplica
+    await q(`CREATE TRIGGER vh_falla_aud BEFORE INSERT ON auditoria FOR EACH ROW WHEN (NEW.accion = 'IMPORTAR_VACACIONES') EXECUTE FUNCTION vh_falla()`);
+    const antesA = await cuenta(`empleado_id=${X3}`);
+    const ma = await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "CX3", fecha_inicial: "2025-10-06", fecha_final: "2025-10-07" }], { quincenas: false });
+    await q("DROP TRIGGER vh_falla_aud ON auditoria");
+    ok("M-5: con la auditoría rota el lote responde 500 y NO queda ninguna solicitud sin traza", ma.resp[0].estado === 500 && (await cuenta(`empleado_id=${X3}`)) === antesA && !JSON.stringify(ma.resp[0].json).includes("fallo simulado"), JSON.stringify(ma.resp[0]));
+    const mb = await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "CX3", fecha_inicial: "2025-10-06", fecha_final: "2025-10-07" }], { quincenas: false });
+    ok("M-5: restablecida la auditoría el mismo lote se aplica", mb.resp[0].estado === 200 && (await cuenta(`empleado_id=${X3}`)) === antesA + 1);
+    // B-4: un empleado bloqueado por otra operación -> mensaje propio
+    const lockEmp = await pg.connect();
+    await lockEmp.query("SELECT pg_advisory_lock(4217, $1)", [X3]);
+    const t1 = Date.now();
+    const b4 = await importarArchivo(b, T, [{ _fila: 2, numero_nomina: "CX3", fecha_inicial: "2025-11-03", fecha_final: "2025-11-04" }], { quincenas: false });
+    await lockEmp.query("SELECT pg_advisory_unlock(4217, $1)", [X3]);
+    lockEmp.release();
+    ok("B-4: empleado bloqueado por una alta manual = 409 con mensaje de empleado (no 'otra importación'), ≈3 s", b4.resp[0].estado === 409 && /uno de los empleados/.test(b4.resp[0].json.mensaje) && !/otra importación/.test(b4.resp[0].json.mensaje) && Date.now() - t1 < 9000, JSON.stringify(b4.resp[0].json));
+    ok("M-4: no hay restricción gist (la validación de traslapes vive en el código bajo 4217)", Number((await q("SELECT COUNT(*) FROM pg_constraint WHERE conrelid='solicitudes_vacaciones'::regclass AND contype='x'")).rows[0].count) === 0);
 
     seccion("Migración sobre un entorno con solicitudes previas");
     ok("las solicitudes previas conservan origen 'solicitud'", (await cuenta("origen='solicitud'")) >= 1);
