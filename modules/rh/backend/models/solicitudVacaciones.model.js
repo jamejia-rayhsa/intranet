@@ -98,6 +98,8 @@ const SolicitudVacaciones = {
   /**
    * Aprobadas del departamento que cubren cada día del rango [desde, hasta]: Map 'YYYY-MM-DD' -> n.
    * Solo cuenta, nunca devuelve quién. excluirId deja fuera la propia solicitud.
+   * Las filas de 'Importar histórico' (origen='historico') cuentan SOLO en días desde hoy (America/Mexico_City): las ya
+   * disfrutadas no afectan a nadie; las futuras aceptadas como aprobadas son ausencias reales y sí ocupan cupo.
    */
   async ocupacionPorDia(departamentoId, desde, hasta, excluirId = null, cliente = grupo) {
     const valores = [departamentoId, desde, hasta];
@@ -118,6 +120,7 @@ const SolicitudVacaciones = {
          AND s.estatus = 'aprobado'
          AND s.fecha_inicial <= $3::date
          AND s.fecha_final >= $2::date
+         AND (s.origen <> 'historico' OR d.dia::date >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)
          ${exclusion}
        GROUP BY 1`,
       valores,
@@ -136,7 +139,8 @@ const SolicitudVacaciones = {
        FROM solicitudes_vacaciones
        WHERE estatus IN ('aprobado', 'pendiente')
          AND fecha_inicial <= $1::date
-         AND fecha_final >= $1::date`,
+         AND fecha_final >= $1::date
+         AND (origen <> 'historico' OR $1::date >= (NOW() AT TIME ZONE 'America/Mexico_City')::date)`,
       [fecha],
     );
     const fila = resultado.rows[0] || {};

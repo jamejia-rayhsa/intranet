@@ -410,7 +410,7 @@ function VistaPreview({ columnas, filas, encabezados, permiteActualizar, textosM
           <p role="status" style={{ fontSize: '0.85rem', color: 'var(--color-texto-medio)', marginTop: '0.75rem' }}>
             {progreso.reintento
               ? `Otra importación en curso: reintentando el mismo lote (${progreso.reintento} de ${progreso.de})…`
-              : progreso.jefes ? 'Asignando jefes inmediatos…' : `Importando… lote ${progreso.actual} de ${progreso.total}`}
+              : progreso.jefes ? 'Asignando jefes inmediatos…' : progreso.texto ? progreso.texto : `Importando… lote ${progreso.actual} de ${progreso.total}`}
           </p>
         )}
       </div>
@@ -473,7 +473,7 @@ function TarjetaResumen({ tipo, valor, etiqueta }) {
   );
 }
 
-function VistaResultado({ resultado, columnas, onNuevo, onCerrar, etiquetasResultado }) {
+function VistaResultado({ resultado, columnas, onNuevo, onCerrar, etiquetasResultado, vistaExtra }) {
   const thEstilo = (etiquetasResultado && etiquetasResultado.contrasteAlto) ? estilos.etiquetaColFuerte : estilos.etiquetaCol;
   const {
     insertados = 0, actualizados = 0, sin_cambios: sinCambios = 0, duplicados = 0, errores = [],
@@ -515,6 +515,8 @@ function VistaResultado({ resultado, columnas, onNuevo, onCerrar, etiquetasResul
             {' '}{et.interrupcion || 'Revisa la lista antes de volver a importar: reimportar el archivo completo duplica las filas que no tienen CURP ni número de nómina.'}
           </div>
         )}
+
+        {vistaExtra && resultado.extra && vistaExtra(resultado.extra)}
 
         {jefes && (
           <p style={{ fontSize: '0.875rem', color: 'var(--color-texto)', margin: '0 0 1rem', overflowWrap: 'anywhere' }}>
@@ -719,6 +721,10 @@ const TEXTOS_MODO_POR_OMISION = {
  *   maxFilas / maxBytesArchivo — topes opcionales del archivo (se avisa antes de la vista previa)
  *   etiquetasResultado — { insertados, duplicados, interrupcion, ninguno }: textos propios de la pantalla de resultado
  *   aviso        — texto fijo bajo el título (alcance de lo que hace la importación)
+ *   alTerminar   — async (acumulado) => objeto | null: paso final opcional DESPUÉS de los lotes (p. ej. recalcular quincenas); se llama si algún lote
+ *                  se aplicó y no hubo error de permisos. Lo devuelto se guarda en `resultado.extra` y lo pinta `vistaExtra(extra)`. Un fallo no oculta el resultado.
+ *   textoAlTerminar — texto de progreso mientras corre `alTerminar`
+ *   vistaExtra   — (extra) => nodo: bloque propio dentro de la pantalla de resultado
  *   verificar    — { ejecutar: async (filas) => datos, vista: (datos) => nodo, puedeAplicar: (datos) => bool, textoBoton: (datos) => string }:
  *                  vista previa DEL SERVIDOR obligatoria antes de aplicar (no escribe nada); sin ella el botón de aplicar no existe
  */
@@ -727,7 +733,7 @@ const esperar = (ms) => new Promise((resolver) => setTimeout(resolver, ms));
 
 export default function ImportadorArchivo({
   titulo, columnas, filasEjemplo, nombreArchivo, onImportar, onImportarJefes, permiteActualizar, textosModo, accionesDescarga,
-  onExito, onCancelar, maxFilas, maxBytesArchivo, etiquetasResultado, aviso, verificar,
+  onExito, onCancelar, maxFilas, maxBytesArchivo, etiquetasResultado, aviso, verificar, alTerminar, textoAlTerminar, vistaExtra,
 }) {
   const [vista, setVista] = useState('seleccion');
   const [filas, setFilas] = useState([]);
@@ -842,6 +848,15 @@ export default function ImportadorArchivo({
       jefes.pendientes = pendientes;
       if (pendientes) jefes.error = errorJefes;
       acumulado.jefes = jefes;
+    }
+    // Paso final opcional (recalcular quincenas...). Se ejecuta aunque un lote posterior haya fallado: lo ya aplicado debe reflejarse.
+    if (alTerminar && !sinPermiso && (acumulado.insertados > 0)) {
+      setProgreso({ actual: 1, total: 1, texto: textoAlTerminar || 'Terminando…' });
+      try {
+        acumulado.extra = await alTerminar(acumulado);
+      } catch (errFinal) {
+        acumulado.extra = { error: (errFinal && errFinal.message) || 'No se pudo completar el paso final' };
+      }
     }
     acumulado.modo = permiteActualizar ? modo : 'omitir';
     delete acumulado.jefes_pendientes;
@@ -962,6 +977,7 @@ export default function ImportadorArchivo({
             onNuevo={reiniciar}
             onCerrar={onCancelar}
             etiquetasResultado={etiquetasResultado}
+            vistaExtra={vistaExtra}
           />
         )}
       </div>

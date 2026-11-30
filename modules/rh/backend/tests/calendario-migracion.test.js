@@ -59,7 +59,9 @@ describe("Migración 009 calendario laboral", () => {
     ["la migración", MIGRACION],
     ["init.sql", INIT],
   ])("%s siembra los 14 festivos oficiales de 2026 y 2027", (_n, sql) => {
-    const bloque = sql.slice(sql.indexOf("INSERT INTO calendario_laboral"));
+    // Solo el INSERT de la 009 (init.sql trae después el de la 015 con los festivos 2025)
+    const inicio = sql.indexOf("INSERT INTO calendario_laboral");
+    const bloque = sql.slice(inicio, sql.indexOf("DO NOTHING", inicio));
     const filas = bloque.match(/\('\d{4}-\d{2}-\d{2}', 'oficial', '[^']+'\)/g) || [];
     expect(filas).toHaveLength(14);
     const delSql = (bloque.match(/\('(\d{4}-\d{2}-\d{2})', 'oficial'/g) || []).map((m) => m.slice(2, 12));

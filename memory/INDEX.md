@@ -13,6 +13,8 @@
 
 ## Últimas entradas
 <!-- formato: - [YYYY-MM-DD] [agente] → archivo#anchor — título -->
+- [2026-11-10] [coder] → code-notes.md — Histórico de vacaciones, correcciones de la revisión: cupo (futuros sí, pasados no), columna Días, reproceso de quincenas reintentable con estado persistente, snapshots por fecha, auditoría transaccional; harness 94/94 pg16+pg17, Chromium 30/30
+- [2026-11-10] [coder] → code-notes.md — Importar histórico de vacaciones: migración 015 (origen, lote, índice único parcial, festivos 2025), candado 4801 + 4217, vista previa con huella, reapertura/recálculo/cierre de quincenas con el motor, anulación por lote; jest, 77 comprobaciones con Postgres 16/17 y motor reales, Chromium 27/27
 - [2026-10-23] orquestador → decisions.md — Fase 3 de Convenios de compra CERRADA (commit en feat/comercial-convenios): 170 convenios, 196 líneas, idempotente
 - [2026-10-23] [coder] → code-notes.md#2026-10-23-coder--convenios-de-compra-fase-3-carga-histórica-del-csv — Correcciones post-revisión Fase 3: folio 90 y VIGENCIA no-fecha → cancelado, inventario histórico a observaciones, columna origen_historico con índice único, dry-run=real, avisos de re-ejecución
 - [2026-10-23] orquestador → decisions.md — Decisiones del humano: folio 90 (VIGENCIA no-fecha) → cancelado; inventario histórico de la columna suelta → observaciones
