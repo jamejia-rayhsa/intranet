@@ -693,6 +693,86 @@ CREATE TABLE IF NOT EXISTS comercial_cache_mba3 (
 CREATE INDEX IF NOT EXISTS idx_comercial_cache_mba3_consultado_en ON comercial_cache_mba3(consultado_en);
 
 -- ============================================
+-- MÓDULO COMERCIAL: movimientos de convenio - Fase 4 (origen: modules/comercial/backend/migrations/005-convenio-movimientos.sql)
+-- ============================================
+
+CREATE TABLE IF NOT EXISTS comercial_convenio_movimientos (
+  id SERIAL PRIMARY KEY,
+  convenio_producto_id INT NOT NULL REFERENCES comercial_convenio_productos(id) ON DELETE CASCADE,
+  tipo TEXT NOT NULL CHECK (tipo IN ('compra_inicial', 'consumo')),
+  cantidad NUMERIC NOT NULL CHECK (cantidad > 0),
+  fecha_movimiento DATE NOT NULL,
+  orden_compra TEXT,
+  comentario TEXT,
+  registrado_por_id INT NOT NULL REFERENCES usuarios(id),
+  fecha_creacion TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE INDEX IF NOT EXISTS idx_comercial_convenio_movimientos_producto
+  ON comercial_convenio_movimientos(convenio_producto_id);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_comercial_convenio_movimientos_compra_inicial
+  ON comercial_convenio_movimientos(convenio_producto_id)
+  WHERE tipo = 'compra_inicial';
+
+-- ============================================
+-- MÓDULO COMERCIAL: consumo automático desde MBA3 (origen: modules/comercial/backend/migrations/006-convenio-movimientos-mba3.sql)
+-- ============================================
+
+ALTER TABLE comercial_convenio_movimientos
+  DROP CONSTRAINT IF EXISTS comercial_convenio_movimientos_tipo_check;
+ALTER TABLE comercial_convenio_movimientos
+  ADD CONSTRAINT comercial_convenio_movimientos_tipo_check
+  CHECK (tipo IN ('compra_inicial', 'consumo', 'devolucion'));
+
+ALTER TABLE comercial_convenio_movimientos
+  ADD COLUMN IF NOT EXISTS origen TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE comercial_convenio_movimientos
+  ADD COLUMN IF NOT EXISTS referencia_externa TEXT;
+
+ALTER TABLE comercial_convenio_movimientos
+  DROP CONSTRAINT IF EXISTS comercial_convenio_movimientos_origen_check;
+ALTER TABLE comercial_convenio_movimientos
+  ADD CONSTRAINT comercial_convenio_movimientos_origen_check
+  CHECK (origen IN ('manual', 'mba3'));
+
+ALTER TABLE comercial_convenio_movimientos ALTER COLUMN registrado_por_id DROP NOT NULL;
+ALTER TABLE comercial_convenio_movimientos
+  DROP CONSTRAINT IF EXISTS comercial_convenio_movimientos_registrado_chk;
+ALTER TABLE comercial_convenio_movimientos
+  ADD CONSTRAINT comercial_convenio_movimientos_registrado_chk
+  CHECK (origen = 'mba3' OR registrado_por_id IS NOT NULL);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_comercial_convenio_movimientos_referencia
+  ON comercial_convenio_movimientos(convenio_producto_id, referencia_externa)
+  WHERE referencia_externa IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS comercial_convenio_sync_mba3 (
+  id INT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+  ultima_fecha_cubierta DATE,
+  ultima_ejecucion TIMESTAMPTZ,
+  ultima_ejecucion_ok TIMESTAMPTZ,
+  ultimo_resultado JSONB
+);
+INSERT INTO comercial_convenio_sync_mba3 (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+
+-- 007: foto del resumen MBA3 por línea de convenio (alimenta el dashboard sin consultar MBA3 en cada
+-- apertura). Idempotente. El recálculo (botón "Actualizar desde MBA3") la reescribe completa.
+-- Reutiliza comercial_convenio_sync_mba3 (fila única, migración 006) como estado de la última corrida.
+CREATE TABLE IF NOT EXISTS comercial_convenio_resumen_mba3 (
+  convenio_producto_id INT PRIMARY KEY REFERENCES comercial_convenio_productos(id) ON DELETE CASCADE,
+  comprado NUMERIC NOT NULL DEFAULT 0,
+  vendido NUMERIC NOT NULL DEFAULT 0,
+  existencia NUMERIC NOT NULL DEFAULT 0,
+  ordenes_compra INT NOT NULL DEFAULT 0,
+  facturas INT NOT NULL DEFAULT 0,
+  ultima_oc DATE,
+  ultima_factura DATE,
+  error TEXT,
+  calculado_en TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- ============================================
 -- MÓDULO RH: Vacaciones (origen: modules/rh/backend/migrations/002-solicitudes-vacaciones.sql)
 -- ============================================
 CREATE TABLE IF NOT EXISTS tabla_calculo_vacaciones (

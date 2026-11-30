@@ -316,3 +316,15 @@
 - [2026-10-28] [coder] Correcciones de la revisión de Mi asistencia/Mi equipo (baja/suspendido, privacidad del jefe, % sin justificadas, F-MA-1..4) y jest determinista -> code-notes.md
 - [2026-11-10] orquestador → decisions.md — Despliegue a staging de Convenios de compra (PR #27, merge bf6587f): respaldo, migraciones 002-004 aplicadas limpias, staging.rayhsa.net 200, API protegida 401
 - [2026-11-10] orquestador → decisions.md — Carga del histórico de Convenios en staging: 170 convenios / 196 líneas, creado_por=jamejia@rayhsa.com.mx, verificado directo en la BD
+- [2026-11-10] [coder] → decisions.md — Convenios de compra Fase 4 CERRADA: registro real de consumo (compra_inicial/consumo, orden_compra), tiempo estimado por ritmo real, ConvenioDetalle.jsx; 1 bug real (Date vs texto) encontrado probando contra Postgres real; pendiente GO para desplegar
+- [2026-11-10] orquestador → decisions.md — GO del humano para desplegar Fase 4 y empezar Fase 5: push + PR #29 abierta; conflictos resueltos (memory/INDEX.md, memory/decisions.md, append-only)
+- [2026-11-10] [coder] → decisions.md — Convenios de compra Fase 5 CERRADA (código): dashboard global (KPIs activos/por vencer 30d/vencidos/sin movimiento 60d), ConveniosDashboard.jsx, BarraProgreso.jsx (componente reutilizable nuevo); verificado contra Postgres real (datos sembrados y limpiados); pendiente PR/merge/despliegue
+- [2026-11-10] orquestador → decisions.md — Despliegue a staging de Convenios Fases 4 y 5 (PR #29, merge 64dc6fd): migración 005 aplicada, front 200, dashboard 401 sin sesión; falta confirmación visual del humano
+- [2026-11-10] [coder] → research.md — Consumo automático desde MBA3: ningún endpoint actual trae cliente+producto+cantidad (facturas solo encabezado; pedidos-detalle/ventas fallan en servidor); se propone endpoint nuevo
+- [2026-11-10] [coder] → research.md — CORRECCIÓN: `pedidos-detalle` SÍ funciona (param `pedido`); `notascredito` trae devoluciones por renglón; `FACTURADOS` siempre 0
+- [2026-11-10] [coder] → decisions.md — Consumo automático de Convenios desde MBA3 construido (migración 006, sincronización diaria, devoluciones restan, planificador apagado por omisión); verificado con MBA3 real en BD aislada; pendiente GO para push/despliegue y para activarlo
+- [2026-11-12] orquestador → decisions.md — Despliegue a staging del consumo automático MBA3 (PR #30, merge d73574e): migración 006 aplicada, sitio 200, API 401 sin sesión; sincronización diaria apagada
+- [2026-11-10] [coder] → code-notes.md — Consumo automático MBA3: trampas (FACTURADOS=0, sufijo -R0001, tope 2000 de paginarTodo, no loguear errores de axios)
+- [2026-11-23] [coder] → decisions.md — Detalle de convenio en vivo desde MBA3: pestañas OC/facturas/resumen vs existencias (reemplaza consumo automático; sin desplegar)
+- [2026-11-23] [coder] → decisions.md — Código de sync diaria MBA3 retirado (migración 006 se conserva)
+- [2026-11-23] [coder] → decisions.md — Dashboard de convenios con foto MBA3 (migración 007, botón Actualizar); sin desplegar

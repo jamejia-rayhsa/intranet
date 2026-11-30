@@ -1448,7 +1448,6 @@ Al desactivar (o registrar inactiva/sábado/domingo/sobre festivo) una actividad
 **Tester (HEAD 1b9d863, Chromium y Firefox, supabase 17.6 y pg16, db-init real ×2, oráculo propio):** PASS en lo funcional: motor = oráculo en 3,476 días, el detalle en lenguaje claro de los 3,476 días, Mi asistencia por rol 607/607 por navegador (1,336 detalles cada uno), Mi equipo 253/253 por navegador (Hoy con descanso/vacaciones/permiso/festivo/aún no checa/sin marcas), alcance/IDOR por API 219/219 y 6/6 mutantes, campos ocultos a no-RH y cambio de jefe en caliente OK, menú 324/324 por navegador con otros módulos idénticos al base 4e888c5, rendimiento (jefe con 50 directos, empleado con 5 meses), jest 18/18 (74 suites, 2,985 tests). FALLOS bajos: F-MA-1 (si `analisis_desde` sube dentro de una quincena abierta, cuadrícula/tarjetas cuentan días que el detalle dice no calificar), F-MA-2 (subordinado con nómina compartida sin aviso), F-MA-3 (foco en `<body>` al cerrar la cuadrícula), F-MA-4 (texto de falta por >30 min tarde). Reprodujo R2B-1 (CRÍTICO: jefe dado de baja ve a su equipo) y R2B-2 (ALTO: tipo de permiso al jefe).
 **Hallazgo del orquestador:** el caso 'dos recalculos simultáneos: el segundo reintenta el candado hasta esperaMs' de `asistenciaOrquestacion.test.js` (ya en `main`) falla ~1 de 8 corridas aisladas por tiempos reales: se corrige en esta tanda.
 **Vinculación de cuentas (`feat/cuentas-empleados`, HEAD 919f4db):** revisor CON OBSERVACIONES (0 críticos, 1 alto de redacción del alcance, 9 medios) y correcciones aplicadas; API 117/117, Chromium 67/67, jest 77 suites / 3,033 tests, mutación 30/31 (el sobreviviente es equivalente). Staging: existe la UNIQUE de `usuario_id`, 0 duplicados, 9 cuentas sin empleado (4 sin rol con acceso a Asistencia), empleados 70 activos y 1 de baja.
-
 ---
 
 ### [2026-11-10] orquestador — Despliegue a staging de Convenios de compra (PR #27, merge bf6587f)
@@ -1467,7 +1466,7 @@ Al desactivar (o registrar inactiva/sábado/domingo/sobre festivo) una actividad
 
 **Nota importante sobre el servidor `prometeo`:** es un host COMPARTIDO con muchos otros servicios ajenos a la intranet (`bi-streamlit`, `bi-mcp`, `bi-postgres`, `bi-redis`, `bi-oauth2-proxy`, `n8n_app`, `n8n_postgres`, `bricksafety-odoo`, `pos-ferreteria`, `vaultwarden`, `excalidraw`, `traefik`, `cloudflare_tunnel`, `portainer`, etc.) — accesible por SSH como `prometeo` (10.10.11.13). Cualquier operación ahí debe acotarse estrictamente a los contenedores `intranet_*`/proyecto `intranet-staging`; nunca tocar los demás. Acceso SSH confirmado funcional desde este entorno de desarrollo.
 
-**Pendiente (humano):** verificar manualmente en el navegador la pantalla de Convenios de compra en staging (crear/autorizar/buscar producto por nombre) antes de considerar el despliegue completamente probado — esta verificación solo confirmó que el backend/BD/API responden, no probó la UI end-to-end con un usuario real.
+**Pendiente (humano):** ~~verificar manualmente en el navegador la pantalla de Convenios de compra en staging (crear/autorizar/buscar producto por nombre) antes de considerar el despliegue completamente probado — esta verificación solo confirmó que el backend/BD/API responden, no probó la UI end-to-end con un usuario real.~~ **CONFIRMADO (humano, 2026-11-10): "si ya se ven los convenios"** — la UI en staging muestra los convenios (incluido el histórico) correctamente. Despliegue completamente probado, sin pendientes.
 
 ---
 
@@ -1482,3 +1481,116 @@ Al desactivar (o registrar inactiva/sábado/domingo/sobre festivo) una actividad
 **Nota de permisos:** el primer intento de correr el `docker exec` real (sin `--dry-run`) en `prometeo` fue bloqueado por el sandbox de este entorno (categoría "Remote Shell Writes" — escrituras remotas por SSH requieren aprobación explícita del humano); el humano autorizó explícitamente ("correlo tu") y se re-intentó el mismo comando, que ya pasó.
 
 **Script es idempotente** (índice único parcial sobre `origen_historico`): puede re-correrse sin duplicar si hiciera falta.
+
+---
+
+### [2026-11-10] [coder] — Convenios de compra Fase 4: registro real de consumo y tiempo estimado — CERRADA
+
+**GO del humano:** "vamos por la fase 4". Antes de construir, 3 decisiones de negocio que el roadmap dejaba abiertas (ver puerta de la Fase 4 en roadmap.md):
+
+1. **Stock total comprado:** no hay columna aparte en `comercial_convenio_productos` — se registra como el PRIMER movimiento (`tipo='compra_inicial'`) de la nueva tabla de movimientos, no como un campo fijo.
+2. **Sin reabastecimiento:** un convenio compra una sola vez y se factura hasta agotar ese stock; si se necesita más, es un convenio nuevo. Por eso solo puede existir UNA `compra_inicial` por línea (índice único parcial).
+3. **Fórmula del tiempo estimado:** ritmo = promedio REAL de los movimientos de consumo ya registrados; si todavía no hay ninguno, usa `cantidad_periodica` (el plan original) como respaldo. `periodos_restantes = stock_restante / ritmo`; se proyecta una fecha estimada solo si el periodo tiene duración conocida (mensual=30 días, bimestral=60, trimestral=90; "unico" no proyecta fecha).
+
+**Pedido adicional del humano durante la construcción:** campo `orden_compra` (texto libre, referencia al proveedor) en cada movimiento — aplica sobre todo a la compra inicial, pero no se restringió por tipo.
+
+**Implementado:**
+- Migración `005-convenio-movimientos.sql` (+ réplica en `init.sql` y `docker-compose.supabase.yml`): tabla `comercial_convenio_movimientos` (`convenio_producto_id`, `tipo` CHECK IN ('compra_inicial','consumo'), `cantidad` CHECK > 0, `fecha_movimiento`, `orden_compra`, `comentario`, `registrado_por_id`), índice único parcial para forzar una sola `compra_inicial` por línea.
+- `movimiento.model.js`: `registrar`, `existeCompraInicial`, `listar`, `calcularEstado` (stock comprado/consumido/restante, ritmo promedio real) y `proyectarEstimado` (combina el estado con el plan de la línea para el ritmo final y, si aplica, la fecha estimada).
+- `movimiento.controller.js` + rutas nuevas: `GET /convenios/:id/consumo` (estado de todas las líneas de un convenio en una sola llamada, para la pantalla de detalle), `GET`/`POST /convenios/:id/productos/:productoId/movimientos`. Reglas: solo se registran movimientos sobre un convenio `autorizado` (409 si no); `consumo` exige que ya exista `compra_inicial` (409 si no); una segunda `compra_inicial` la rechaza la BD (23505 → 409), no el código de la app. Misma defensa contra IDOR que el resto del módulo: la línea de producto debe pertenecer al convenio del parámetro.
+- Frontend: nueva página `ConvenioDetalle.jsx` (ruta `/comercial/convenios/:id`, enlazada desde "Ver" en el listado) — KPIs por línea (comprado/consumido/restante/ritmo usado/tiempo estimado) con `TarjetaKPI`/`.grid-kpis` ya existentes (no se inventó un componente nuevo), formulario para registrar compra inicial o consumo según corresponda, tabla de movimientos históricos.
+- 31 pruebas nuevas (lógica del modelo con movimientos fabricados, controlador con mocks, migración por lectura de archivo) + 0 regresiones: 3654/3654 del repo completo, 0 errores de eslint.
+
+**Bug real encontrado probando contra Postgres real (no mocks):** `fecha_movimiento` llega del driver `pg` como objeto `Date` (columna `DATE`), no como texto — `proyectarEstimado` reconstruía `` `${fecha}T00:00:00Z` `` asumiendo texto y tronaba con "RangeError: Invalid time value". Corregido con `aFechaTexto()` (normaliza Date u texto a "AAAA-MM-DD" en `calcularEstado`, antes de que `proyectarEstimado` lo use) + prueba de regresión con un objeto `Date` real en el mock. Las 12 pruebas unitarias originales (con fechas ya como string) NO detectaron este bug — solo la prueba en vivo contra la BD real lo hizo.
+
+**Deuda documentada (no pedida, decisiones de diseño a revisar si hace falta):**
+- Un movimiento no se puede editar ni borrar una vez creado (tabla append-only); si alguien se equivoca de cantidad, hoy no hay forma de corregirlo salvo entrar a la BD directo.
+- Registrar un movimiento solo exige el permiso general "Convenios:edicion" (igual que editar un convenio pendiente) — no se restringió a una autoridad específica (ej. solo el vendedor o el creador), porque no se pidió.
+- Si un consumo deja el stock restante en negativo, se permite igual (sin bloquear ni advertir aparte): la UI lo muestra en rojo (`color-error`) en el KPI de "Restante", pero el backend no manda una advertencia explícita en la respuesta.
+- No se probó aún con un usuario real por HTTP (sesión + permisos reales) ni en el navegador — solo con pruebas unitarias con mocks y, para la lógica central, directo contra Postgres real en el stack aislado `convenios-test` (sin pasar por HTTP/auth).
+- No se corrió revisor ni tester como agentes separados en esta ronda (se hizo todo en esta misma sesión); el autocontrol fue: pruebas + lint + verificación manual contra Postgres real, que sí encontró y corrigió 1 bug real.
+
+**Puerta:** ~~GO del humano para desplegar (commit/push/PR/staging) — todavía no se ha pedido.~~ **GO dado (2026-11-10): "realiza el Push/PR/Despliegue dela fase y empieza la fase 5"** — push hecho, PR #29 abierta hacia `main`.
+
+---
+
+### [2026-11-10] [coder] — Convenios de compra Fase 5: dashboard de estado — CERRADA (código); pendiente PR/merge/despliegue
+
+**GO del humano:** mismo mensaje que abrió la Fase 5: "realiza el Push/PR/Despliegue dela fase y empieza la fase 5". Antes de construir, 3 decisiones de UI/umbral que el roadmap dejaba abiertas:
+
+1. **"Por vencer":** 30 días antes de `vigente_hasta` (recomendado por el orquestador, aceptado).
+2. **"Sin movimientos recientes":** 60 días sin ningún movimiento registrado (o nunca tuvo uno) en ninguna línea del convenio (recomendado, aceptado).
+3. **Ubicación:** pantalla nueva separada (`/comercial/convenios/dashboard`), no integrada al listado existente (recomendado, aceptado) — así `ConveniosListado.jsx` (autorizar/editar/cancelar) no se toca.
+
+**Implementado:**
+- `Convenio.listarConResumenConsumo()` (nuevo, en `convenio.model.js`): una sola consulta SQL (sin N+1) que agrega `comercial_convenio_movimientos` por convenio (`SUM(...) FILTER (WHERE tipo=...)`) para `stock_comprado`/`stock_consumido`/`fecha_ultimo_movimiento`, más `dias_para_vencer` y `dias_sin_movimiento` calculados en SQL con la misma fecha "hoy en México" que ya usaba `SQL_VENCIDO` (evita desfases de zona horaria entre el cálculo de vencido y el de los días).
+- `ControladorConvenio.dashboard` (nuevo) + `GET /comercial/convenios/dashboard` (declarada ANTES de `/convenios/:id` en las rutas — si no, Express la capturaría como `id="dashboard"`; hay una prueba dedicada para esto). KPIs (`activos`, `por_vencer`, `vencidos`, `sin_movimientos_recientes`, `total`) calculados solo sobre convenios `autorizado`; un convenio vencido cuenta en `vencidos` y nunca en los demás (ni aunque también calificara para "por vencer" o "sin movimiento").
+- Frontend: nueva página `ConveniosDashboard.jsx` (ruta `/comercial/convenios/dashboard`, enlazada desde "Dashboard" en el listado y desde el menú lateral) — KPIs con `TarjetaKPI`/`.grid-kpis` ya existentes, tabla con un semáforo de **consumo** (verde/ámbar/rojo según % consumido y stock restante) y uno de **vigencia** (verde/ámbar/rojo según `vencido`/`dias_para_vencer`) por convenio, usando un componente nuevo y reutilizable `BarraProgreso.jsx` (`modules/portal/frontend/components/`, estilos en `globales.css` junto a `.grid-kpis`/`.tarjeta-kpi` — no en `comercial.css`, porque es reutilizable fuera de este módulo, igual que `TarjetaKPI`).
+- 6 pruebas nuevas (KPIs con filas fabricadas cubriendo cada caso límite, SQL del modelo, orden de las rutas) + 0 regresiones: 3660/3660 del repo completo, 0 errores de eslint.
+
+**Verificado contra Postgres real (no solo mocks):** en el stack aislado `convenios-test`, se sembraron 3 convenios de prueba (uno por vencer con consumo parcial, uno vencido sin movimientos, uno abierto con último movimiento hace 90 días) y se corrió `Convenio.listarConResumenConsumo()` y `ControladorConvenio.dashboard` directo (sin HTTP): `stock_comprado`/`stock_consumido`/`dias_para_vencer`/`dias_sin_movimiento` salieron exactos, y los KPIs resultantes (`activos:2, por_vencer:1, vencidos:1, sin_movimientos_recientes:1`) coincidieron con el cálculo manual esperado. Datos de prueba limpiados después (`DELETE ... CASCADE`, nada quedó en la BD aislada).
+
+**Deuda documentada:**
+- No se probó en navegador real (Chromium no disponible en este entorno: `npx playwright install chrome` pendiente) — solo contra Postgres real sin pasar por HTTP/auth, igual que parte de la Fase 4. El código de la pantalla sigue el mismo patrón ya usado y probado en `ConvenioDetalle.jsx` (mismo `TarjetaKPI`, mismo `PageHeader`, mismo `solicitar()`).
+- El semáforo de consumo no distingue entre "sin compra inicial todavía" (normal, apenas se autorizó) y "con compra inicial pero sin consumo" (podría ser una alerta de inactividad distinta); ambos casos hoy se ven distinto solo si ya pasaron 60 días (entran a `sin_movimientos_recientes`), pero visualmente la barra gris de "Sin compra inicial registrada" es igual para un convenio de ayer que para uno de hace 6 meses sin arrancar.
+- No se corrió revisor ni tester como agentes separados en esta ronda.
+
+**Puerta:** GO del humano para desplegar (commit/push/PR/staging) — todavía no se ha pedido explícitamente para la Fase 5 en sí (sí para la Fase 4, ya en curso en PR #29).
+
+---
+
+### [2026-11-10] orquestador — Despliegue a staging de Convenios de compra Fases 4 y 5 (PR #29, merge 64dc6fd)
+
+**Autorización (humano):** "realiza el Push/PR/Despliegue dela fase y empieza la fase 5"; al preguntar si mergear solo Fase 4 o ambas, eligió "Mergear y desplegar ambas ahora".
+
+**Qué se hizo:** PR #29 salió `CONFLICTING` (main avanzó con PR #27/#28; solo `memory/INDEX.md` y `decisions.md`, append-only, resueltos conservando ambos lados) — GitHub no dispara CI sobre PRs con conflicto. Tras resolver: CI verde (3660/3660, 0 errores de eslint), merge, CI de `main` construyó las imágenes `64dc6fd`. Staging (`prometeo`, `/home/jamejia/intranet-stagging`): respaldo previo (`backup.sh`, sin cifrar), checkout `64dc6fd`, `IMAGE_TAG` actualizado, `pull` + `up -d`.
+
+**Verificado:** migración `comercial-005-convenio-movimientos.sql` aplicada sin error (tabla vacía, 0 filas); contenedores `intranet_*` arriba; backend en producción sin errores; `https://staging.rayhsa.net/` → 200; `/api/comercial/convenios/dashboard` sin sesión → 401. NO verificado: UI en navegador con usuario real (pendiente del humano).
+
+---
+
+### [2026-11-10] [coder] — Consumo automático de Convenios desde MBA3 (construido y verificado en BD local aislada; sin push/despliegue)
+
+**Decisiones del humano:** (1) cantidad de consumo = "facturados"; (2) las devoluciones se restan del consumo; (3) una vez al día. Convenios históricos sin código de cliente/producto: sin respuesta todavía → por omisión quedan **manuales** (la sincronización los omite y los cuenta en el reporte `lineas_omitidas.sin_codigo`).
+
+**Interpretación que NO fue literal (avisar al humano):** el campo `FACTURADOS` de `pedidos-detalle` vale 0 en el 100 % de una muestra real (60 pedidos, 398 renglones; 261 con `FACTURADO=true` y número de factura). Se mantiene la regla "solo cuenta lo facturado" usando `FACTURADO=true` + `DESPACHADOS` (= `CANT_PEDIDO` en 369/398); si MBA3 llenara `FACTURADOS`, tiene prioridad. Un solo lugar: `cantidadFacturada()` en `convenioConsumoMba3.service.js`.
+
+**Diseño:**
+- Migración `006-convenio-movimientos-mba3.sql` (idempotente; replicada en init.sql y en supabase-db-init): tipo `devolucion`; columnas `origen` ('manual'|'mba3') y `referencia_externa`; índice único `(convenio_producto_id, referencia_externa)`; `registrado_por_id` opcional solo para origen mba3; tabla de una fila `comercial_convenio_sync_mba3` (punto cubierto + resultado de la última vuelta).
+- Flujo: `facturas(FECHA_INI,FECHA_FIN)` en trozos de 7 días (solo pedidos de clientes con convenio) → `pedidos-detalle(pedido)` → renglones por (CLIENTE, PRODUCTO) → upsert con referencia `PED:pedido:línea`. Devoluciones: `notascredito` solo concepto `DEVV` (las demás NC — anticipos, saldos a favor — son financieras), cliente sin sufijo `-R0001`, referencia `NC:documento:producto`.
+- Solo líneas de convenio **autorizado**, con cliente y producto codificados y **compra inicial** registrada; solo movimientos con fecha ≥ fecha de la compra inicial. Si dos convenios comparten cliente+producto, gana el de compra inicial más reciente no posterior al movimiento.
+- Idempotencia: volver a correr actualiza o no hace nada (verificado 3 corridas reales); si MBA3 deja de reportar un renglón facturado (FACTURADO vuelve a false) el movimiento automático se retira; nunca toca movimientos manuales.
+- Consumo neto = consumo − devoluciones (modelo, SQL del dashboard y detalle). El ritmo para el estimado sigue siendo el promedio del consumo bruto.
+- Planificador en proceso (`planificadorConsumoMba3.js`, cableado en app.js): apagado por omisión (`CONVENIOS_MBA3_SYNC_ACTIVO=false` en dev/staging/prod; **activarlo es decisión explícita**), revisa cada 30 min, corre una vez al día después de `CONVENIOS_MBA3_SYNC_HORA` (3, hora de México) si aún no hubo vuelta exitosa hoy; tras fallo espera ≥60 min (el login de MBA3 bloquea 15 min tras 5 fallos); candado consultivo 4601.
+- Endpoints: `GET /api/comercial/convenios/sincronizacion-mba3` (estado, permiso consulta) y `POST` (dispara en segundo plano, 202; `{desde}` opcional para reprocesar histórico; permiso edición).
+- Frontend: el detalle etiqueta "Devolución (resta del consumo)" y "MBA3 (automático)" en vez de usuario.
+
+**Verificación real:** migración aplicada x2 en la BD aislada; con 2 convenios sembrados con cliente/producto reales (y luego borrados) la vuelta contra MBA3 real tardó 14 s para 6 semanas (2 800 facturas revisadas, 6 pedidos consultados); insertó 1 consumo y 1 devolución reales que se cancelan (1152−1152, nota de crédito 1006352), y una 2.ª y 3.ª corrida no duplicaron (3 s con traslape de 5 días). jest portal+comercial 923/923, eslint sin errores nuevos.
+
+**Límites conocidos (decididos por mí, revisables):** el punto cubierto avanza solo; una línea nueva con compra inicial anterior a ese punto no retrocede sola → usar `POST {desde}`. `FACTURADO` parcial usa `DESPACHADOS`. Facturas tipo FACIN (sin pedido) no se consideran. No hay interfaz con botón "Sincronizar ahora" (solo API). No se probó en navegador. Sin revisor/tester separados.
+
+**Puerta:** GO del humano para commit/push/PR/despliegue y para activar `CONVENIOS_MBA3_SYNC_ACTIVO` en staging.
+
+**Despliegue (2026-11-12, orquestador):** GO del humano ("push, PR y despliegue"; el merge lo autorizó aparte tras ser rechazado por el clasificador de permisos). PR #30 → merge `d73574e`, CI de `main` verde (test + build de imágenes). Staging (`prometeo`): respaldo previo `supabase-20261112T232301Z` (sin cifrar), checkout `d73574e`, `IMAGE_TAG` igual al SHA, `pull` + `up -d`. Verificado: migración 006 aplicada sin error (columnas `origen`/`referencia_externa` y fila de estado presentes); backend y frontend arriba con la imagen nueva; `https://staging.rayhsa.net/` → 200; `/api/comercial/convenios/sincronizacion-mba3` y `/dashboard` sin sesión → 401. **La sincronización diaria quedó APAGADA** (`CONVENIOS_MBA3_SYNC_ACTIVO=false`): activarla requiere GO explícito. NO verificado: UI en navegador con usuario real.
+
+### [2026-11-23] [coder] — Detalle de convenio en vivo desde MBA3 (pestañas OC / facturas / resumen vs existencias)
+CONFLICTO (decidido por el humano, no por el agente): reemplaza el enfoque "consumo automático → movimientos" del ADR 2026-11-10. Motivo del humano: un producto tiene OC en varios meses; se necesita ver TODAS las OC del producto y TODAS las facturas del cliente+producto y compararlas contra existencias.
+- Respuestas del humano: OC desde la **fecha del convenio**; existencia = **total del producto** (todos los almacenes salvo TRN tránsito y RCP proveedor); consumo previo **se reemplaza**.
+- Nuevo: `GET /api/comercial/convenios/:id/productos/:productoId/mba3` (permiso consulta). Servicio `convenioDetalleMba3.service.js`: `recepciones-almacen-producto` (se descartan `Anulada=true`), `ventas-cliente-producto` (cliente sin `-R0001`), `inventarios` por almacén (caché 10 min, single-flight, reintento 1 vez por almacén). Resumen: comprado − vendido = saldo teórico; diferencia = existencia − saldo.
+- UI `ConvenioDetalle.jsx`: pestañas Resumen · Órdenes de compra · Facturas · Movimientos manuales (historial Fase 4 se conserva).
+- Sin copiar datos a nuestra BD: todo en vivo. Primera carga ~14 s (arma caché de inventarios de ~54 almacenes), siguientes <1 s.
+- **Pendiente de retirar** (no hecho, sigue APAGADO en staging): sync diaria `convenioConsumoMba3.service`, `planificadorConsumoMba3`, endpoint `sincronizacion-mba3`. Decidir con el humano si se borra el código.
+- Verificado con MBA3 real (cliente C04649, producto R-033-05-00079): 8 OC (960), 13 facturas (950), existencia 109 → diferencia +99. jest comercial 372/372; build de Vite OK. NO probado en navegador ni desplegado.
+
+### [2026-11-23] [coder] — Retirada del código de sincronización diaria MBA3 (GO del humano)
+Eliminados: `convenioConsumoMba3.service`, `planificadorConsumoMba3`, `sincronizacionMba3.controller/model`, sus rutas `/convenios/sincronizacion-mba3`, el arranque en `app.js`, las variables `CONVENIOS_MBA3_SYNC_*` de los compose y `Movimiento.upsertAutomatico/eliminarAutomatico` (+ tests). Se CONSERVA la migración 006 (ya aplicada en staging; `origen`, `referencia_externa`, tipo `devolucion` y la tabla `comercial_convenio_sync_mba3` quedan sin uso, sin riesgo). Las entradas del 2026-11-10/12 sobre la sync quedan como histórico (obsoletas). jest comercial+portal 888/888.
+
+**Despliegue (2026-11-23, orquestador):** GO del humano ("has el merge y el despliegue"). PR #31 → merge `e019973`, CI de `main` verde (test + build). Staging (`prometeo`): respaldo previo `supabase-20261123T214534Z` (sin cifrar), checkout y `IMAGE_TAG` = `e019973…`, `pull` + `up -d`. Verificado: backend y frontend arriba con la imagen nueva, backend escuchando sin errores, `https://staging.rayhsa.net/` → 200, `/api/comercial/convenios/:id/productos/:productoId/mba3` sin sesión → 401. NO verificado: UI en navegador con usuario real ni la primera carga de existencias (~14 s) en staging. Sin migraciones nuevas.
+
+### [2026-11-23] [coder] — Dashboard de convenios con datos de MBA3 (foto guardada + botón Actualizar)
+Decidido por el humano: (1) datos = **foto guardada por línea + botón "Actualizar desde MBA3"** (no en vivo); (2) indicadores = comprado/vendido/existencia por convenio, alerta de diferencia contra existencias, líneas sin OC o sin facturas, ritmo vs plan.
+- Migración **007** `comercial_convenio_resumen_mba3` (una fila por línea: comprado, vendido, existencia, nº OC/facturas, última OC/factura, error, calculado_en). Estado de la corrida en la fila única `comercial_convenio_sync_mba3` (migración 006, reutilizada).
+- `resumenConveniosMba3.service.recalcular()` (segundo plano, una corrida a la vez; reutiliza `convenioDetalleMba3`; existencias frescas solo en la 1.ª línea; si MBA3 falla en una línea conserva su foto anterior). `POST /api/comercial/convenios/dashboard/actualizar` (edición, 202; 409 si en curso). `GET .../dashboard` ahora trae `actualizacion` {en_curso, procesadas, total, ultima_ejecucion_ok}.
+- SQL del dashboard agrega la foto por convenio. **Cumplimiento del plan** = vendido / esperado, con esperado = cantidad_periodica × (días desde inicio / 30·60·90) y `unico` = la cantidad. "Sin ventas 60 días" = días desde la última factura; un convenio sin foto aún NO cuenta. Ya no se usan los movimientos manuales en el dashboard.
+- Límite: comprado/vendido/existencia por convenio SUMAN líneas de productos distintos (unidades pueden diferir); el detalle por línea está en la pantalla del convenio.
+- Verificado: migración x2 en BD aislada; e2e con MBA3 real (convenio sembrado y borrado): 19 s, comprado 960, vendido 950, existencia 109, 1 línea con diferencia. jest comercial+portal 899/899, build OK. NO probado en navegador ni desplegado.

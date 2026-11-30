@@ -113,3 +113,25 @@ describe("Convenio.listar — R-8: ILIKE escapado", () => {
     expect(params).toEqual(["%Juan%"]);
   });
 });
+
+describe("Convenio.listarConResumenConsumo — Fase 5 (dashboard): agregado sin N+1", () => {
+  it("una sola consulta, sin parámetros, con el agregado por convenio y 'hoy en México' para los días", async () => {
+    grupo.query.mockResolvedValue({ rows: [{ id: 1 }] });
+    const filas = await Convenio.listarConResumenConsumo();
+    expect(grupo.query).toHaveBeenCalledTimes(1);
+    const [sql, params] = grupo.query.mock.calls[0];
+    expect(params).toBeUndefined();
+    expect(sql).toMatch(/America\/Mexico_City/);
+    // Foto MBA3 por línea (migración 007), agregada por convenio.
+    expect(sql).toMatch(/JOIN comercial_convenio_resumen_mba3 r ON r\.convenio_producto_id = p\.id/);
+    expect(sql).toMatch(/SUM\(r\.comprado\) AS comprado/);
+    expect(sql).toMatch(/SUM\(r\.vendido\) AS vendido/);
+    expect(sql).toMatch(/SUM\(r\.existencia\) AS existencia/);
+    expect(sql).toMatch(/AS lineas_con_diferencia/);
+    expect(sql).toMatch(/AS esperado_plan/);
+    expect(sql).toMatch(/AS dias_para_vencer/);
+    expect(sql).toMatch(/AS dias_sin_movimiento/);
+    expect(sql).toMatch(/GROUP BY p\.convenio_id/);
+    expect(filas).toEqual([{ id: 1 }]);
+  });
+});
